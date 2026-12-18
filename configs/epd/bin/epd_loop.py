@@ -1341,8 +1341,8 @@ def trust_main_clone() -> None:
 # which until 2026-10-29 somebody had to remember to run by hand); check the release is
 # healthy; tag it prod/<UTC yyyymmdd-hhmm> on origin, the durable record of what ran when.
 # When a step after the first change fails, it puts the release before back by itself: the
-# database restored from the copy taken just before the migration (only when a migration
-# ran), the previous images back with `standee rollback`, the result checked, and the run
+# database put back from the attempt's pre-start copy when the new code started and the write
+# fence holds (ops #827), the previous images back with `standee rollback`, the result checked, and the run
 # dies saying what failed and what state prod is in. A put-back is not tagged: no new
 # release went live.
 
@@ -1765,8 +1765,99 @@ def tag_release(ref: str, kind: str, previous: str, reason: str, backups: list[t
     return None
 
 
+# ---- the exact pre-start copy a failed start goes back to (ops #827, RollCall #802) ---------------------
+#
+# RollCall's start-up may change its database before it serves (#802's compaction, a VACUUM, is one such
+# change; it stays off unless ROLLCALL_DB_COMPACT=auto). So every release takes one copy of the live file
+# for its own attempt just before the new code can start (rollcall_release_db.take: checked, fingerprinted,
+# at a path named by the attempt) and does not start without it. When the release fails after the new code
+# started, the undo stops the app, puts the database back from exactly that copy only when the write fence
+# holds (no process holds the file, and it holds exactly what the copy holds: nothing accepted after the copy
+# is lost), then the previous images, and checks health and the file. When the fence does not hold, the
+# database is left as it is and the undo says it is incomplete: never an old copy over accepted writes.
+
+#: The live database on the host: deploy/compose.live.yaml mounts PROD_HOME/var at /data.
+PROD_DB = Path(os.environ.get("EPD_PROD_DB", str(PROD_HOME / "var" / "rollcall.db")))
+#: Where each release attempt's copy lives (0700): <store>/<attempt>/rollcall.db and its manifest.json.
+RELEASE_DB_STORE = Path(os.environ.get("EPD_RELEASE_DB_STORE", str(DEPLOY_LOCK.parent / "release-db")))
+#: Seconds the app gets to stop before an undo compares and restores the database.
+STOP_TIMEOUT_S = 60
+
+
+class StartAttempt:
+    """One release's mutation boundary: its verified copy (rollcall_release_db.Snapshot), and the identity of
+    the container that ran before the new code could start ('' when none ran)."""
+
+    def __init__(self, snapshot, container: str):
+        self.snapshot, self.container = snapshot, container
+
+
+def release_db():
+    """rollcall_release_db, beside this file."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import rollcall_release_db
+
+    return rollcall_release_db
+
+
+def prod_container_state() -> tuple[str, bool]:
+    """(the live container's identity: its id and when it started, '' when there is none; whether it runs).
+    A container recreated or restarted has a new identity: the new code (or an old one again) started."""
+    r = sh(["docker", "inspect", PROD_CONTAINER, "--format", "{{.Id}} {{.State.StartedAt}} {{.State.Running}}"],
+           check=False)
+    words = r.stdout.split() if r.returncode == 0 else []
+    if len(words) != 3:
+        return "", False
+    return f"{words[0]} {words[1]}", words[2] == "true"
+
+
+def take_start_copy(ref: str) -> StartAttempt:
+    """The verified copy of the live database this release's start may rely on, bound to a new attempt, and
+    the container that runs now. Dies (nothing changed) when there is none: the new code must not start."""
+    rdb = release_db()
+    attempt = f"{ref[:12]}-{dt.datetime.now(dt.UTC):%Y%m%dT%H%M%SZ}-{os.getpid()}-{os.urandom(3).hex()}"
+    try:
+        snap = rdb.take(PROD_DB, RELEASE_DB_STORE, attempt)
+        rdb.check_fresh(snap, attempt, RELEASE_DB_STORE)
+    except rdb.SnapshotRefused as e:
+        die(f"refusing to release {ref[:12]}: no verified copy of the live database to start from ({e}); "
+            f"nothing was changed")
+    container, _running = prod_container_state()
+    log(f"pre-start copy of {PROD_DB}: {snap.path} (sha256 {snap.sha256[:16]}, quick_check ok)")
+    return StartAttempt(snap, container)
+
+
+def put_start_copy_back(attempt: StartAttempt) -> str | None:
+    """After a failed start: stop the app, and put the attempt's copy back only when the write fence holds.
+    None when the database is exactly the copy again; else why it is not (the database as it was then)."""
+    rdb = release_db()
+    snap = attempt.snapshot
+    r = sh(["docker", "stop", "-t", str(STOP_TIMEOUT_S), PROD_CONTAINER], check=False)
+    _ident, running = prod_container_state()
+    if running:
+        return (f"the database is NOT restored: `docker stop {PROD_CONTAINER}` did not stop it (exit {r.returncode}), "
+                f"so writes could not be fenced off; the pre-start copy is {snap.path} (sha256 {snap.sha256})")
+    why = rdb.fence(snap)
+    if why:
+        return (f"the database is NOT restored, it is left as the failed release left it: {why}. Putting the pre-start "
+                f"copy {snap.path} (sha256 {snap.sha256}) back would lose them; decide by hand")
+    log(f"undo: write fence holds (nothing holds {snap.live}; it holds exactly what the copy holds): putting back "
+        f"{snap.path}")
+    try:
+        kept = rdb.restore(snap)
+    except rdb.RestoreFailed as e:
+        files = "the live files were changed" if e.changed else "the live files are as they were"
+        return f"the database restore did NOT complete ({e}); {files}; the pre-start copy is {snap.path} (sha256 {snap.sha256})"
+    if kept:
+        log(f"undo: the failed release's files kept aside: {', '.join(map(str, kept))}")
+    return None
+
+
 def newest_backup(env: str) -> Path:
-    """The newest database copy `standee backup` keeps for `env`: what a restore puts back.
+    """The newest database copy `standee backup` keeps for `env`: named in the release's record and for a
+    decision by hand; never put back by itself (a failed start goes back to its own pre-start copy, ops #827).
     (A release's copies are `--label deploy`: always written, so the newest is the one just taken.)"""
     r = sh(["standee", "backup", env, "--list"], check=False)
     found = []
@@ -1781,34 +1872,54 @@ def newest_backup(env: str) -> Path:
     return Path(max(found)[1])
 
 
-def restore_prod_db(backup: Path) -> bool:
-    """Put `backup` back as the live database (sqlite's backup API, inside the running container)."""
-    return sh(["standee", "backup", PROD_ENV, "--restore", str(backup), "--yes"], check=False).returncode == 0
-
-
-def undo_release(ref: str, stage: str, why: str, was_running: str, restore_from: Path | None) -> None:
+def undo_release(ref: str, stage: str, why: str, was_running: str, restore_from: Path | None,
+                 attempt: StartAttempt | None = None) -> None:
     """Put the live product back as it was before the release of `ref`, check it, and die saying
     what failed and where prod stands now. Never returns.
 
-    The database goes back first, while the new code still runs (a restore needs a running
-    container), then `standee rollback` recreates the container from the previous images, so the
-    old code starts fresh on the old database. When the restore could not run first, it runs into
-    whatever container runs after the rollback, and the app is restarted to open it.
+    When the new code may have started (the live container is not the one that ran before the
+    attempt, still running: it was recreated or restarted), the app is stopped and the database goes
+    back to exactly the attempt's pre-start copy, but only when the write fence holds
+    (put_start_copy_back); then the previous images: `standee rollback` recreates the container from
+    them, or `standee restart` starts them again when they are what is there. Then health, the
+    database version and the file itself (quick_check) are checked. Anything not proven back (no
+    copy, a fence that does not hold, a restore that did not complete) makes the undo INCOMPLETE and
+    prod NOT HEALTHY, whatever /api/health says. `restore_from`, the standee copy taken just before a
+    migration, is named for a decision by hand and never put back by itself (ops #827).
     """
     log(f"RELEASE FAILED while {stage}: {why}")
     done: list[str] = []
     left: list[str] = []
-    restored = restart = False
-    if restore_from:
-        log(f"undo: restoring the database from {restore_from} (the copy taken just before the migration)")
-        restored = restore_prod_db(restore_from)
+    db_left: str | None = None
+    started = True
+    if attempt is not None:
+        ident, running = prod_container_state()
+        started = not (attempt.container and ident == attempt.container and running)
+    if attempt is None:
+        db_left = "the database is NOT restored: this release had no pre-start copy to put back"
+    elif not started:
+        done.append("database left as it was (the new code never started: the container that ran before still runs)")
+    else:
+        db_left = put_start_copy_back(attempt)
+        if db_left is None:
+            done.append(f"database restored from {attempt.snapshot.path}, this attempt's pre-start copy (sha256 "
+                        f"{attempt.snapshot.sha256[:16]}; the write fence held: nothing written after it is lost)")
+    if db_left:
+        if restore_from:
+            db_left += f"; the copy taken just before the migration is {restore_from}"
+        left.append(db_left)
     now = prod_image()
     if not was_running:
         left.append("no live container ran before this release, so there are no previous images to go back to")
-    elif now == was_running:
+    elif now == was_running and not started:
         done.append(f"the images that ran before ({_short_image(was_running)}) are the ones running "
                     f"(a failed `standee up` puts them back itself)")
-        restart = restored
+    elif now == was_running:
+        r = sh(["standee", "restart", PROD_ENV], check=False)
+        if r.returncode == 0:
+            done.append(f"the images that ran before ({_short_image(was_running)}) started again")
+        else:
+            left.append(f"`standee restart {PROD_ENV}` failed (exit {r.returncode}): run it again")
     else:
         log(f"undo: back to the previous images ({_short_image(was_running)})")
         r = sh(["standee", "rollback", PROD_ENV], check=False)
@@ -1817,20 +1928,16 @@ def undo_release(ref: str, stage: str, why: str, was_running: str, restore_from:
         else:
             left.append(f"`standee rollback {PROD_ENV}` did not put the previous images "
                         f"({_short_image(was_running)}) back (exit {r.returncode}): {_last_line(r.stderr or r.stdout)}")
-    if restore_from and not restored:
-        log("undo: restoring the database again, into the container that runs now")
-        restored = restart = restore_prod_db(restore_from)
-    if not restore_from:
-        done.append("database left as it was (no migration had run)")
-    elif restored:
-        done.append(f"database restored from {restore_from}, the copy taken just before the migration "
-                    f"(anything written after it is not in it)")
-    else:
-        left.append(f"the database is NOT restored: run `standee backup {PROD_ENV} --restore {restore_from} "
-                    f"--yes`, then `standee restart {PROD_ENV}`")
-    if restart and sh(["standee", "restart", PROD_ENV], check=False).returncode != 0:
-        left.append(f"`standee restart {PROD_ENV}` after the restore failed: run it again")
     problems = [p for p in [prod_mount_problem()] if p] + prod_health_problems()
+    if attempt is not None:
+        if was_running and prod_image() != was_running:
+            problems.append(f"the live container does not run the previous images ({_short_image(was_running)})")
+        said = release_db().quick_check(PROD_DB, immutable=False) if PROD_DB.exists() else f"{PROD_DB} is missing"
+        if said != "ok":
+            problems.append(f"the live database fails quick_check: {said[:200]}")
+        if db_left:
+            problems.append("the database is not proven to be the pre-start copy")
+        log(f"undo: this attempt's pre-start copy stays at {attempt.snapshot.path}")
     state = ("healthy (/api/health ok, database at the head of the code that runs)" if not problems
              else "NOT HEALTHY: " + "; ".join(problems))
     global _LAST_RELEASE_UNDO
@@ -2109,6 +2216,8 @@ def _deploy_prod(ref: str, kind: str = "forward", reason: str = "") -> str | Non
         backups = [("backup", str(newest_backup(PROD_ENV)))]
     except ReleaseFailed as e:  # the copy was written (standee said so); only its name is unread
         backups = [("backup", f"unknown ({e})")]
+    # the copy a failed start goes back to, bound to this attempt; no copy, no start (ops #827)
+    attempt = take_start_copy(ref)
     stage, restore_from, heads = "starting the new images (`standee up`)", None, ()
     try:
         up_prod(ref)
@@ -2149,14 +2258,16 @@ def _deploy_prod(ref: str, kind: str = "forward", reason: str = "") -> str | Non
         if problems:
             raise ReleaseFailed("; ".join(problems))
     except SystemExit:  # a helper died (wait_for_url); its ERROR line above says why
-        undo_release(ref, stage, "see the ERROR line above", was_running, restore_from)
+        undo_release(ref, stage, "see the ERROR line above", was_running, restore_from, attempt)
     except StandeeLockBusy as e:  # `standee up` never started: nothing to undo when the old images still run
         if prod_image() == was_running:
+            release_db().discard(attempt.snapshot)
             die(f"release of {ref[:12]} called off while {stage}: {e}; nothing was changed", DEPLOY_BUSY)
-        undo_release(ref, stage, str(e), was_running, restore_from)
+        undo_release(ref, stage, str(e), was_running, restore_from, attempt)
     except Exception as e:  # any failure after the first change is undone, expected or not
-        undo_release(ref, stage, str(e), was_running, restore_from)
+        undo_release(ref, stage, str(e), was_running, restore_from, attempt)
     log(f"release of {ref[:12]} is live and healthy: /api/health ok, database at head ({', '.join(heads)})")
+    release_db().discard(attempt.snapshot)  # live and healthy: the attempt's copy is not needed
     return tag_release(ref, kind, previous, reason, backups)
 
 

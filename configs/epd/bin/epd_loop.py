@@ -143,6 +143,9 @@ DEPLOY_BUSY = 75
 DEPLOY_REFUSED = 76
 #: deploy_prod's exit code when the commit asked for is the one live now: nothing to release, nothing changed.
 DEPLOY_ALREADY_LIVE = 77
+#: deploy_prod's exit code when a release with a candidate gate stopped before prod: its one candidate image
+#: did not build, could not be shown to be the commit, or its gate blocked or could not judge. Nothing changed.
+DEPLOY_STOPPED = 78
 #: Where the release tags go: origin of REPO_CHECKOUT (shine2lay/rollcall), as prod/<UTC yyyymmdd-hhmm>.
 RELEASE_TAG_PREFIX = "prod/"
 #: Who hears when a healthy release could not be tagged (rollcall_cd_notify.role).
@@ -1340,6 +1343,15 @@ def trust_main_clone() -> None:
 # wait for the URL; migrate the database (`alembic upgrade head` inside the new container,
 # which until 2026-10-29 somebody had to remember to run by hand); check the release is
 # healthy; tag it prod/<UTC yyyymmdd-hhmm> on origin, the durable record of what ran when.
+#
+# A forward release given a candidate gate (rollcall_cd_deploy's, Shine e645366 Fix 3) builds the
+# image once instead, before anything is changed: after the order guard, the tier-prod compose
+# model builds it at the commit under a tag of its own (CANDIDATE_TAG), its id is read and checked
+# to say it was built at the commit, and the gate runs on that id. A build failure, a mismatch, a
+# block or a cannot-judge stops with DEPLOY_STOPPED, prod untouched. Past the gate the backup is
+# taken, standee_put_image.py keeps what runs as standee's rollback and points the environment's
+# tag at that id, and `standee up --no-build` starts it: the live container must then run exactly
+# that id (not a rebuild), or the release is undone like any other failed step.
 # When a step after the first change fails, it puts the release before back by itself: the
 # database restored from the copy taken just before the migration (only when a migration
 # ran), the previous images back with `standee rollback`, the result checked, and the run
@@ -1483,6 +1495,194 @@ def backup_before_release() -> None:
         if not standee_lock_busy(r):
             die(f"command failed ({r.returncode}): {' '.join(cmd)}")
         wait_for_standee_lock("the backup before the release", deadline, r)
+
+
+# ---- one candidate image: built once, gated, then put up as it is (Shine e645366 Fix 3) ---------------
+
+#: The tag a release's candidate image is built under: each build moves it, so old candidates do not pile up;
+#: everything after the build goes by the image's id, which no later build or tag can change.
+CANDIDATE_TAG = os.environ.get("EPD_CANDIDATE_TAG", f"{REPO_NAME}:{PROD_ENV}-candidate")
+#: Run by standee's own interpreter: keeps what runs as standee's rollback, then points the env's tag at an id.
+PUT_IMAGE_SCRIPT = Path(__file__).resolve().parent / "standee_put_image.py"
+#: standee_put_image.py's exit code when standee's record does not say the live container runs what it runs.
+PUT_IMAGE_REFUSED = 3
+IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+class CandidateStopped(RuntimeError):
+    """The candidate did not build, is not the commit, or its gate did not pass: stopped before prod."""
+
+
+def prod_compose_spec() -> tuple[list[str], str]:
+    """(the compose files REPO_CHECKOUT's standee.yaml names for tier prod, its front-door service, the one
+    built). ValueError saying what is missing."""
+    import yaml  # the host's python3 has it; only a release needs it
+
+    try:
+        spec = yaml.safe_load((REPO_CHECKOUT / "standee.yaml").read_text()) or {}
+    except (OSError, yaml.YAMLError) as e:
+        raise ValueError(f"could not read {REPO_CHECKOUT / 'standee.yaml'}: {e}") from e
+    tier = ((spec.get("tiers") or {}).get("prod") or {})
+    files = tier.get("compose") or spec.get("compose") or []
+    if isinstance(files, str):
+        files = [files]
+    if not files:
+        raise ValueError(f"{REPO_CHECKOUT / 'standee.yaml'} names no compose file for tier prod")
+    service = str(((spec.get("expose") or {}).get("service")) or "")
+    return [str(f) for f in files], service
+
+
+def candidate_identity(ref: str) -> str:
+    """The id of the image CANDIDATE_TAG names now, which must say it was built at `ref` (its revision label
+    and ROLLCALL_COMMIT, both from GIT_SHA in deploy/Dockerfile). CandidateStopped otherwise."""
+    r = sh(["docker", "image", "inspect", CANDIDATE_TAG, "--format",
+            "{{.Id}}\n{{json .Config.Labels}}\n{{json .Config.Env}}"], check=False)  # JSON holds no raw newline
+    if r.returncode != 0:
+        raise CandidateStopped(f"the candidate {CANDIDATE_TAG} is not there after its build: {_last_line(r.stderr)}")
+    try:
+        image_id, labels_json, env_json = r.stdout.strip().split("\n")
+        labels = json.loads(labels_json) or {}
+        env = dict(e.split("=", 1) for e in (json.loads(env_json) or []) if "=" in e)
+    except ValueError as e:
+        raise CandidateStopped(f"could not read the candidate {CANDIDATE_TAG}: {e}") from e
+    if not IMAGE_ID.fullmatch(image_id):
+        raise CandidateStopped(f"the candidate {CANDIDATE_TAG} has no image id ({image_id[:80]!r})")
+    said = {REVISION_LABEL: labels.get(REVISION_LABEL, ""), "ROLLCALL_COMMIT": env.get("ROLLCALL_COMMIT", "")}
+    wrong = [f"{k} {v or 'missing'}" for k, v in said.items() if v != ref]
+    if wrong:
+        raise CandidateStopped(f"the candidate {image_id[:19]} says {', '.join(wrong)}, not {ref}")
+    return image_id
+
+
+def build_candidate(ref: str) -> str:
+    """Build the image for `ref` once, from REPO_CHECKOUT with tier prod's compose model (the build standee's
+    `up` would run: same files, same project, GIT_SHA=`ref`), under CANDIDATE_TAG: nothing that runs, and no
+    tag standee starts or rolls back to, is touched. Tried again after a pause on a registry or network error,
+    like `standee up`. Its id, checked by candidate_identity; CandidateStopped when it did not build."""
+    try:
+        files, service = prod_compose_spec()
+    except ValueError as e:
+        raise CandidateStopped(str(e)) from e
+    if not service:
+        raise CandidateStopped(f"{REPO_CHECKOUT / 'standee.yaml'} names no front-door service to build")
+    with tempfile.TemporaryDirectory(prefix="epd-candidate-") as tmp:
+        override = Path(tmp) / "candidate.yaml"  # outside the checkout, which stays clean; JSON is YAML
+        override.write_text(json.dumps({"services": {service: {"image": CANDIDATE_TAG}}}) + "\n")
+        cmd = ["docker", "compose", "--project-directory", str(REPO_CHECKOUT), "-p", PROD_ENV]
+        for f in files:
+            cmd += ["-f", str(REPO_CHECKOUT / f)]
+        cmd += ["-f", str(override), "build", service]
+        env = {**os.environ, "GIT_SHA": ref}
+        tries, n = len(UP_RETRY_WAITS) + 1, 1
+        while True:
+            r = sh(cmd, check=False, env=env)
+            if r.returncode == 0:
+                break
+            cause = transient_up_error(f"{r.stdout}\n{r.stderr}")
+            if not cause or n == tries:
+                raise CandidateStopped(f"building the candidate exited {r.returncode}"
+                                       + (f" on try {n} of {tries} (registry or network: {cause})" if cause else "")
+                                       + f": {_last_line(r.stderr or r.stdout)}")
+            pause = UP_RETRY_WAITS[n - 1]
+            log(f"building the candidate failed on a registry or network error ({cause}); "
+                f"trying again in {pause}s (try {n + 1} of {tries})")
+            time.sleep(pause)
+            n += 1
+    return candidate_identity(ref)
+
+
+def prepare_candidate(ref: str, gate) -> str:
+    """The one candidate for `ref`: built, proved to be `ref`, and passed by `gate(ref, image_id)` (None when it
+    passed, else why not). Its id. Dies DEPLOY_STOPPED, nothing changed, on any failure."""
+    t0 = time.monotonic()
+    try:
+        if not prod_image():
+            raise CandidateStopped(f"no live container {PROD_CONTAINER}: there is nothing to keep as the rollback")
+        candidate = build_candidate(ref)
+        built_s = time.monotonic() - t0
+        log(f"candidate {candidate} built at {ref[:12]} in {built_s:.0f}s ({CANDIDATE_TAG})")
+        try:
+            stop = gate(ref, candidate)
+        except Exception as e:  # a gate that cannot run cannot pass
+            stop = f"the gate could not run: {type(e).__name__}: {e}"
+        if stop:
+            raise CandidateStopped(stop)
+        log(f"candidate {candidate[:19]} passed its gate in {time.monotonic() - t0 - built_s:.0f}s")
+        return candidate
+    except CandidateStopped as e:
+        die(f"release of {ref[:12]} stopped before prod: {e}; nothing was changed", DEPLOY_STOPPED)
+        raise  # die exits; for type checkers
+
+
+def standee_python() -> str:
+    """The interpreter of the installed standee (the `standee` script's #! line): its own modules, record
+    and lock, never a copy of them. EPD_STANDEE_PYTHON overrides."""
+    if override := os.environ.get("EPD_STANDEE_PYTHON"):
+        return override
+    exe = shutil.which("standee")
+    if not exe:
+        raise ReleaseFailed("standee is not on PATH")
+    first = Path(exe).read_text(errors="replace").split("\n", 1)[0]
+    if not first.startswith("#!") or not first[2:].strip():
+        raise ReleaseFailed(f"{exe} does not start with a #! line naming standee's interpreter")
+    return first[2:].strip().split()[0]
+
+
+def put_candidate(candidate: str, was_running: str, deadline: float) -> str:
+    """standee_put_image.py: what runs (`was_running`) kept as standee's rollback, then the environment's tag
+    pointed at `candidate`; the tag it moved. Waits out standee's lock until `deadline` (StandeeLockBusy, the
+    tag unmoved); ReleaseFailed on anything else (a refusal changes nothing; the caller undoes the rest)."""
+    try:
+        _files, service = prod_compose_spec()
+    except ValueError as e:
+        raise ReleaseFailed(str(e)) from e
+    cmd = [standee_python(), "-I", str(PUT_IMAGE_SCRIPT), PROD_ENV, service, candidate, was_running]
+    while True:
+        r = sh(cmd, check=False)
+        if r.returncode == 0:
+            break
+        if standee_lock_busy(r):
+            wait_for_standee_lock("keeping the running images as the rollback", deadline, r)
+            continue
+        what = "refused" if r.returncode == PUT_IMAGE_REFUSED else "failed"
+        raise ReleaseFailed(f"putting the candidate up {what} (exit {r.returncode}): {_last_line(r.stderr or r.stdout)}")
+    try:
+        target = str(json.loads(r.stdout.strip().splitlines()[-1])["target"])
+    except (ValueError, KeyError, IndexError) as e:
+        raise ReleaseFailed(f"putting the candidate up said nothing readable: {_last_line(r.stdout)}") from e
+    log(f"kept {_short_image(was_running)} as {PROD_ENV}'s rollback; {target} is now {_short_image(candidate)}")
+    return target
+
+
+def up_candidate(ref: str, candidate: str, was_running: str) -> None:
+    """Put the gated `candidate` (an image id) live without building: put_candidate, then `standee up
+    --no-build --wait` of the checkout at `ref`, whose own failure path returns to `was_running`. The live
+    container must then run exactly `candidate` (ReleaseFailed otherwise). StandeeLockBusy when standee's lock
+    stayed taken: then the tag is pointed back at `was_running`, which still runs."""
+    deadline = clock_seconds() + STANDEE_LOCK_LIMIT
+    target = put_candidate(candidate, was_running, deadline)
+    cmd = ["standee", "up", str(REPO_CHECKOUT), "--tier", "prod", "--host-port", PROD_HOST_PORT, "--no-build", "--wait"]
+    if PROD_ENV != f"{REPO_NAME}-prod":  # as up_prod: never --name for the live one
+        cmd += ["--name", PROD_ENV]
+    t0 = time.monotonic()
+    while True:
+        r = sh(cmd, check=False, env={**os.environ, "GIT_SHA": ref})
+        if r.returncode == 0:
+            break
+        if standee_lock_busy(r):
+            try:
+                wait_for_standee_lock("`standee up --no-build`", deadline, r)
+            except StandeeLockBusy:
+                sh(["docker", "tag", was_running, target], check=False)  # standee never started: back as it was
+                raise
+            continue
+        raise ReleaseFailed(f"`standee up --no-build` exited {r.returncode}: {_last_line(r.stderr or r.stdout)}")
+    now = prod_image()
+    if now != candidate:
+        if now == was_running:  # the container was not recreated: the tag names what runs again
+            sh(["docker", "tag", was_running, target], check=False)
+        raise ReleaseFailed(f"the live container runs {now or 'nothing'}, not the gated candidate {candidate}")
+    log(f"the live container runs the gated candidate {candidate} (swapped in {time.monotonic() - t0:.0f}s)")
 
 
 def prod_alembic(args: str) -> subprocess.CompletedProcess:
@@ -1871,18 +2071,10 @@ def planned_mount_problem() -> str | None:
     from, an empty database outside ~/rollcall, and `standee rollback` would recreate the old images
     with the same files.
     """
-    import yaml  # the host's python3 has it; only a release needs it
-
     try:
-        spec = yaml.safe_load((REPO_CHECKOUT / "standee.yaml").read_text()) or {}
-    except (OSError, yaml.YAMLError) as e:
-        return f"could not read {REPO_CHECKOUT / 'standee.yaml'}: {e}"
-    tier = ((spec.get("tiers") or {}).get("prod") or {})
-    files = tier.get("compose") or spec.get("compose") or []
-    if isinstance(files, str):
-        files = [files]
-    if not files:
-        return f"{REPO_CHECKOUT / 'standee.yaml'} names no compose file for tier prod"
+        files, _service = prod_compose_spec()
+    except ValueError as e:
+        return str(e)
     cmd = ["docker", "compose", "--project-directory", str(REPO_CHECKOUT)]
     for f in files:
         cmd += ["-f", str(REPO_CHECKOUT / f)]
@@ -1899,19 +2091,24 @@ def planned_mount_problem() -> str | None:
     return None
 
 
-def deploy_prod(ref: str, kind: str = "forward", reason: str = "") -> str | None:
+def deploy_prod(ref: str, kind: str = "forward", reason: str = "", gate=None) -> str | None:
     """Put the live product on `ref`; one deploy at a time (DEPLOY_LOCK, DEPLOY_BUSY when taken).
 
     `kind`: forward (a newer commit; the order guard refuses anything else) or undo (an older commit
     goes back live). `reason`: why, for the release tag's message. Exits DEPLOY_REFUSED or
     DEPLOY_ALREADY_LIVE, nothing changed, when the order guard says no.
+    `gate` (forward only): gate(ref, image_id) -> None when it passes, else why not. Given one, the release
+    builds one candidate image, gates it and puts exactly that image live (prepare_candidate, up_candidate);
+    DEPLOY_STOPPED, nothing changed, when it does not pass. Without one, `standee up` builds as before.
     """
     if kind not in RELEASE_KINDS:
         die(f"deploy_prod: kind must be one of {', '.join(RELEASE_KINDS)}, got {kind!r}; nothing was changed")
     if not re.fullmatch(r"[0-9a-f]{40}", ref or ""):
         die(f"deploy_prod: ref must be a full 40-character commit sha, got {ref!r}; nothing was changed")
+    if gate is not None and kind != "forward":
+        die(f"deploy_prod: a candidate gate is for a forward release, not {kind!r}; nothing was changed")
     with deploy_lock():
-        return _deploy_prod(ref, kind, reason)
+        return _deploy_prod(ref, kind, reason, gate)
 
 
 SCHEDULER_LOCK_WAIT_S = float(os.environ.get("EPD_SCHEDULER_LOCK_WAIT_S", "90"))
@@ -1991,19 +2188,20 @@ def _announce_release(**kw) -> None:
         log(f"WARNING: could not send owner deploy ping: {type(e).__name__}: {e}")
 
 
-def release_prod(ref: str, kind: str = "forward", reason: str = "") -> dict:
+def release_prod(ref: str, kind: str = "forward", reason: str = "", gate=None) -> dict:
     """Wrapper around deploy_prod: runs deploy_prod, seeds QA on prod, checks scheduler_lock, and sends
     the owner Telegram deploy ping on every deploy (forward, undo, self-undone failure or UNDO INCOMPLETE).
-    Refusals before any change re-raise without an owner ping.
+    Refusals before any change (a candidate stopped before prod included) re-raise without an owner ping.
+    `gate`: deploy_prod's.
     """
     global _LAST_RELEASE_UNDO
     _LAST_RELEASE_UNDO = None
     prev_sha, since_s, subjects, before_tags = _previous_release_info(ref, kind)
     ping_kind = "undo" if kind == "undo" else "deploy"
     try:
-        tag = deploy_prod(ref, kind=kind, reason=reason)
+        tag = deploy_prod(ref, kind=kind, reason=reason, gate=gate)
     except SystemExit as exc:
-        if exc.code in (DEPLOY_BUSY, DEPLOY_REFUSED, DEPLOY_ALREADY_LIVE):
+        if exc.code in (DEPLOY_BUSY, DEPLOY_REFUSED, DEPLOY_ALREADY_LIVE, DEPLOY_STOPPED):
             raise
         undo = _LAST_RELEASE_UNDO
         if undo is None:
@@ -2059,7 +2257,7 @@ def full_commit(sha: str) -> str:
     return full if r.returncode == 0 and len(full) == 40 else sha
 
 
-def _deploy_prod(ref: str, kind: str = "forward", reason: str = "") -> str | None:
+def _deploy_prod(ref: str, kind: str = "forward", reason: str = "", gate=None) -> str | None:
     """Put the live product on `ref`: backup, up, migrate, health check; undone by itself on a failure.
 
     `standee up` on an existing environment updates it in place: same name,
@@ -2099,6 +2297,8 @@ def _deploy_prod(ref: str, kind: str = "forward", reason: str = "") -> str | Non
     if refused:
         die(f"refusing to release {ref[:12]} ({kind}): {refused[0]}; nothing was changed", refused[1])
     previous = full_commit(running)  # for the tag; '' -> the newest prod/* tag's, else unknown
+    # the one image this release puts live, built and gated before anything is changed (DEPLOY_STOPPED)
+    candidate = prepare_candidate(ref, gate) if gate is not None else ""
     ensure_qa_password()  # before `up`: the container reads the env file at start
     was_running = prod_image()
     try:
@@ -2110,8 +2310,13 @@ def _deploy_prod(ref: str, kind: str = "forward", reason: str = "") -> str | Non
     except ReleaseFailed as e:  # the copy was written (standee said so); only its name is unread
         backups = [("backup", f"unknown ({e})")]
     stage, restore_from, heads = "starting the new images (`standee up`)", None, ()
+    if candidate:
+        stage = f"putting the gated candidate {_short_image(candidate)} live (`standee up --no-build`)"
     try:
-        up_prod(ref)
+        if candidate:
+            up_candidate(ref, candidate, was_running)
+        else:
+            up_prod(ref)
         stage = "checking the live database is still mounted"
         problem = prod_mount_problem()
         if problem:

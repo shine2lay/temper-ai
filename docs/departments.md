@@ -280,8 +280,15 @@ What stays here, as `wt deploy`'s hooks:
 - The release: `configs/epd/bin/rollcall_cd_deploy.py deploy --sha S --kind
   deploy|undo --reason TEXT` (wt.yaml's `run` and `undo`), one release of S
   through `epd_loop.deploy_prod` (backup, up, migrate, health, its own undo).
-  Exit 0 live (or live already, deploy_prod's 77), 75 busy, 76 out of order,
-  1 failed; `wt deploy` reads them.
+  For `--kind deploy` it builds one candidate image at S (inside the deploy
+  lock, after the order guard, before any change), checks its id says S,
+  runs RollCall's owner-action gate on that id, and puts exactly that id
+  live with `standee up --no-build` (`standee_put_image.py` keeps what ran
+  as standee's rollback first). No staging put, no browser smoke in the
+  release: staging and QA's once-live pass stay separate (Shine e645366
+  Fix 3). Exit 0 live (or live already, deploy_prod's 77), 75 busy, 76 out
+  of order, 1 failed or stopped before prod (deploy_prod's 78);
+  `wt deploy` reads them.
 - Which failures are money tests: `configs/epd/bin/rollcall_cd_money.py
   critical --repo --run --head --list` (wt.yaml's `ci.critical_check`), by
   RollCall's `scripts/money-tests.toml`.

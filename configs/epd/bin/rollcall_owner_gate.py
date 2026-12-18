@@ -3,8 +3,9 @@
 
     rollcall_owner_gate.py run --sha S --image IMAGE
         Runs the gate on IMAGE (which must be built at S) and prints its record. Exit 0 pass, 1 block,
-        2 cannot judge. rollcall_cd_deploy.deploy() calls gate() for --kind deploy, after staging is green
-        and before prod; a 1 or 2 there stops the release with prod untouched.
+        2 cannot judge. For --kind deploy, rollcall_cd_deploy.owner_action_gate calls gate() with the id of
+        the one candidate image epd_loop built at S, before prod is touched, and that id is what goes live;
+        a 1 or 2 there (or a run on any other image) stops the release with prod untouched.
 
 What one run does (contract: ~/rollcall-checks/owner-actions/CONTRACT.md):
   1. snapshots: every corpus/fixed/*.json (each checked against corpus/MANIFEST.json) and the newest

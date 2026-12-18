@@ -45,18 +45,6 @@ def cd(tmp_path, monkeypatch):
     monkeypatch.setattr(cd, "checkout", lambda sha: cd.checked_out.append(sha))
     monkeypatch.setattr(cd, "run_release", lambda sha, kind, reason: cd.released.append((sha, kind, reason))
                         or cd.release_result)
-    # The staging put and the smoke runs: `cd.steps` lists (step, base url, password) in order, `cd.step_codes`
-    # sets a step's exit code (default 0, green).
-    cd.steps, cd.step_codes = [], {}
-
-    def run_step(argv, *, env=None, ceiling_s):
-        step = " ".join(argv[:2])
-        cd.steps.append((step, (env or {}).get("ROLLCALL_SMOKE_BASE_URL"), (env or {}).get("ROLLCALL_QA_PASSWORD")))
-        code = cd.step_codes.get(step, 0)
-        return code, (["FAILED qa/smoke/test_f1_overview.py::test_f1 - net liq differs", "1 failed"] if code else ["ok"])
-
-    monkeypatch.setattr(cd, "run_step", run_step)
-    monkeypatch.setattr(cd, "container_secret", lambda container, argv: f"pw-of-{container}")
     fake_gate(cd, monkeypatch)
     return cd
 
@@ -82,7 +70,7 @@ def fake_gate(cd, monkeypatch):
 
 def test_the_exit_codes_are_the_ones_deploy_prod_names(cd):
     text = (BIN / "epd_loop.py").read_text()
-    for name in ("DEPLOY_BUSY", "DEPLOY_REFUSED", "DEPLOY_ALREADY_LIVE"):
+    for name in ("DEPLOY_BUSY", "DEPLOY_REFUSED", "DEPLOY_ALREADY_LIVE", "DEPLOY_STOPPED"):
         assert f"{name} = {getattr(cd, name)}\n" in text, name
     assert set(cd.RELEASE_KIND) == set(cd.KINDS) and set(cd.RELEASE_KIND.values()) == {"forward", "undo"}
     assert 'RELEASE_KINDS = ("forward", "undo")' in text
@@ -93,87 +81,89 @@ def test_a_healthy_release_exits_0_after_one_release_of_that_commit(cd):
     assert cd.checked_out == [A] and cd.released == [(A, "deploy", "master aaaaaaaa, quiet 2m")]
 
 
-# ---- QA's smoke tests around a release (TEST-SMOKE-BOTH) ---------------------------------------------
+# ---- one candidate, gated, then live (Shine e645366 Fix 3): no staging put, no smoke in the release ----
 
 
-def test_green_staging_and_live_smoke_put_staging_first_then_release_then_smoke_prod(cd):
-    assert cd.deploy(A, "deploy", "master aaaaaaaa") == 0
-    assert cd.steps == [
-        ("rollcall-staging put", None, None),
-        ("make smoke-before", "http://127.0.0.1:8030", "pw-of-rollcall-staging-rollcall-1"),
-        ("make smoke-live", "http://127.0.0.1:8020", "pw-of-rollcall-prod-rollcall-1"),
-    ]
-    assert cd.released == [(A, "deploy", "master aaaaaaaa")]
+CAND = "sha256:" + "c" * 64
 
 
-@pytest.mark.parametrize("red", ["rollcall-staging put", "make smoke-before"])
-def test_a_red_staging_put_or_smoke_before_stops_before_prod(cd, red, capsys):
-    cd.step_codes[red] = 1
-    assert cd.deploy(A, "deploy", "master aaaaaaaa") == 1
-    assert cd.released == []  # prod untouched
-    assert [s[0] for s in cd.steps][-1] == red and "make smoke-live" not in [s[0] for s in cd.steps]
+def test_the_release_has_no_staging_put_and_no_browser_smoke(cd):
+    """The standing staging copy and QA's smoke suites are not part of a release any more."""
+    text = (BIN / "rollcall_cd_deploy.py").read_text()
+    code = text.split('"""', 2)[2]  # past the docstring, which says what is no longer here
+    for gone in ("rollcall-staging", "smoke-before", "smoke-live", "8030", "make smoke", "ROLLCALL_SMOKE"):
+        assert gone not in code, gone
+    for name in ("before_prod", "smoke", "run_step", "container_secret", "STAGING_PUT", "STAGING_IMAGE"):
+        assert not hasattr(cd, name), name
+    assert "rollcall-staging" not in (BIN / "epd_loop.py").read_text().split("# ---- one candidate image", 1)[1] \
+        .split("def prod_mount_problem", 1)[0]
+
+
+def test_a_forward_release_hands_deploy_prod_the_owner_action_gate_and_an_undo_none(tmp_path, monkeypatch):
+    cd = fresh_module(tmp_path, monkeypatch)
+    # the child really imports the hook and finds the gate it names
+    r = subprocess.run([sys.executable, "-c", "import rollcall_cd_deploy as m; print(callable(m.owner_action_gate))"],
+                       cwd=BIN, capture_output=True, text=True, env={**os.environ, "ROLLCALL_CD_STATE": str(tmp_path)})
+    assert r.stdout.strip() == "True", r.stderr
+    seen = []
+
+    class P:
+        def __init__(self, cmd, cwd, env, **kw):
+            seen.append(cmd)
+            self.stdout = iter(["ok\n"])
+
+        def wait(self):
+            return 0
+
+    monkeypatch.setattr(cd.subprocess, "Popen", P)
+    cd.run_release(A, "deploy", "master aaaaaaaa")
+    cd.run_release(B, "undo", "money test failed")
+    code = seen[0][2]
+    assert "gate=rollcall_cd_deploy.owner_action_gate if sys.argv[2] == 'forward' else None" in code
+    assert [c[-2] for c in seen] == ["forward", "undo"]
+
+
+def test_a_passing_gate_on_the_candidate_id_lets_the_release_go_on(cd, monkeypatch, capsys):
+    og = cd.rollcall_owner_gate
+    monkeypatch.setattr(og, "gate", lambda sha, image: cd.gated.append((sha, image))
+                        or og.Gate(og.PASS, {"tried": 25, "refused": 0, "not_exercisable": 24, "ms": 20000,
+                                             "image_id": image}))
+    assert cd.owner_action_gate(A, CAND) is None
+    assert cd.gated == [(A, CAND)]  # by id: the bytes that go live, not a tag another build can move
     out = capsys.readouterr().out
-    assert "stopped before prod" in out and "prod was not touched" in out
-    assert "pw-of-" not in out  # the password is never printed
+    assert f"owner-action gate on the candidate {CAND} at {A[:12]}" in out and "gate passed: tried 25" in out
 
 
-def test_a_red_live_smoke_exits_1_after_the_release_naming_the_last_good_commit(cd, monkeypatch, capsys):
-    monkeypatch.setenv("DEPLOY_LIVE_SHA", B)
-    cd.step_codes["make smoke-live"] = 1
-    assert cd.deploy(A, "deploy", "master aaaaaaaa") == 1  # wt deploy's undo hook puts B back
-    assert cd.released == [(A, "deploy", "master aaaaaaaa")]
-    out = capsys.readouterr().out
-    assert f"last good commit {B[:12]} back" in out and "FAILED qa/smoke/test_f1_overview.py" in out
-    assert "pw-of-" not in out
+def test_a_gate_that_passed_on_another_image_does_not_pass(cd, monkeypatch):
+    og = cd.rollcall_owner_gate
+    monkeypatch.setattr(og, "gate", lambda sha, image: og.Gate(og.PASS, {"image_id": "sha256:" + "d" * 64}))
+    assert "not the candidate" in cd.owner_action_gate(A, CAND)
 
 
-# ---- RollCall's owner-action gate between staging and prod (rollcall #61) ----------------------------
-
-
-def test_a_passing_gate_runs_on_the_staging_image_after_smoke_before_and_the_release_goes_on(cd, capsys):
-    assert cd.deploy(A, "deploy", "master aaaaaaaa") == 0
-    assert cd.gated == [(A, "rollcall:rollcall-staging")]
-    assert cd.released == [(A, "deploy", "master aaaaaaaa")]
-    assert "owner-action gate passed: tried 25" in capsys.readouterr().out
-
-
-def test_a_gate_block_stops_the_release_before_prod(cd, capsys):
+def test_a_gate_block_or_cannot_judge_is_why_the_release_stops(cd):
     cd.gate_code = cd.rollcall_owner_gate.BLOCK
+    assert cd.owner_action_gate(A, CAND).startswith("owner-action gate blocked 1: follow_mid on rc-d3b78606")
+    cd.gate_code = cd.rollcall_owner_gate.CANNOT_JUDGE
+    assert cd.owner_action_gate(A, CAND) == "owner-action gate cannot judge: harness file changed since it was " \
+                                            "pinned: entry.py"
+
+
+def test_a_candidate_stopped_before_prod_exits_1_saying_prod_was_not_touched(cd, capsys):
+    cd.release_result = (cd.DEPLOY_STOPPED, "release of aaaaaaaaaaaa stopped before prod: owner-action gate "
+                                            "blocked 1: follow_mid; nothing was changed")
     assert cd.deploy(A, "deploy", "master aaaaaaaa") == 1
-    assert cd.released == [] and "make smoke-live" not in [s[0] for s in cd.steps]
     out = capsys.readouterr().out
-    assert "stopped before prod: owner-action gate blocked 1: follow_mid on rc-d3b78606" in out
+    assert "stopped before prod: release of aaaaaaaaaaaa stopped before prod: owner-action gate blocked 1" in out
     assert "prod was not touched" in out
 
 
-def test_a_gate_that_cannot_judge_stops_the_release_before_prod(cd, capsys):
-    cd.gate_code = cd.rollcall_owner_gate.CANNOT_JUDGE
-    assert cd.deploy(A, "deploy", "master aaaaaaaa") == 1
-    assert cd.released == []
-    assert "stopped before prod: owner-action gate cannot judge: harness file changed" in capsys.readouterr().out
-
-
-def test_red_staging_skips_the_gate(cd):
-    cd.step_codes["make smoke-before"] = 1
-    assert cd.deploy(A, "deploy", "master aaaaaaaa") == 1
-    assert cd.gated == []
-
-
-def test_an_undo_runs_no_smoke_and_a_failed_release_no_live_smoke(cd):
-    assert cd.deploy(B, "undo", "smoke-live red on aaaaaaaa") == 0
-    assert cd.steps == [] and cd.gated == []  # an undo stays fast: no staging, smoke or owner-action gate
-    cd.release_result = (1, "health failed; undone")
-    assert cd.deploy(A, "deploy", "master aaaaaaaa") == 1
-    assert [s[0] for s in cd.steps] == ["rollcall-staging put", "make smoke-before"]
-
-
-def test_run_step_stops_a_run_past_its_ceiling(cd, monkeypatch, tmp_path):
-    importlib.reload(cd)  # the real run_step
-    monkeypatch.setattr(cd, "CHECKOUT", tmp_path)
-    code, tail = cd.run_step([sys.executable, "-c", "import time; print('started', flush=True); time.sleep(30)"],
-                             ceiling_s=0.5)
-    assert code == cd.CEILING_EXIT and tail[0] == "started" and "ceiling" in tail[-1]
-    assert cd.run_step([sys.executable, "-c", "print('x'); raise SystemExit(3)"], ceiling_s=30) == (3, ["x"])
+def test_an_undo_and_a_forward_release_both_go_through_one_release(cd, capsys):
+    assert cd.deploy(B, "undo", "money test failed on aaaaaaaa") == 0
+    assert cd.deploy(A, "deploy", "master aaaaaaaa") == 0
+    assert cd.released == [(B, "undo", "money test failed on aaaaaaaa"), (A, "deploy", "master aaaaaaaa")]
+    assert cd.gated == []  # the gate runs inside deploy_prod (faked here), never in the hook itself
+    out = capsys.readouterr().out
+    assert f"undo of {B[:12]} took " in out and f"deploy of {A[:12]} took " in out
 
 
 @pytest.mark.parametrize("release_code, exit_code", [
@@ -260,8 +250,6 @@ def repo(tmp_path, monkeypatch):
     (home / "fixtures").mkdir(parents=True)
     (home / ".env").write_text("NOT_A_SECRET=1\n")
     monkeypatch.setattr(cd, "REPO_URL", str(origin))
-    monkeypatch.setattr(cd, "run_step", lambda argv, *, env=None, ceiling_s: (0, ["ok"]))  # staging + smoke: green
-    monkeypatch.setattr(cd, "container_secret", lambda container, argv: "")
     fake_gate(cd, monkeypatch)
     cd.ensure_clone()
     return cd, work, first, second
@@ -357,7 +345,7 @@ def test_the_release_runs_deploy_prod_from_the_clone_with_the_live_home(tmp_path
     assert code == 1 and why == "/api/health says ok=False"
     # --kind undo is release_prod's kind undo, the reason goes to its tag; each its own argument
     assert seen["cmd"][-3:] == [A, "undo", "money test failed on bbbbbbbb"]
-    assert "epd_loop.release_prod(sys.argv[1], kind=sys.argv[2], reason=sys.argv[3])" in seen["cmd"][2]
+    assert "epd_loop.release_prod(sys.argv[1], kind=sys.argv[2], reason=sys.argv[3], gate=" in seen["cmd"][2]
     seen.clear()
     cd.run_release(A, "deploy", "master aaaaaaaa")
     assert seen["cmd"][-3:] == [A, "forward", "master aaaaaaaa"]

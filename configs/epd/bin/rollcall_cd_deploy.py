@@ -7,13 +7,15 @@
         already), 75 when another release holds the clone or deploy_prod's lock, 76 when deploy_prod's
         order guard refused (the live commit is no ancestor of S); both: nothing changed. 1 otherwise.
 
-        --kind deploy wraps the release in QA's smoke tests (rollcall qa/smoke, TEST-SMOKE-BOTH): first
-        `rollcall-staging put S` and QA's before-release smoke against the staging copy (red: exit 1,
-        prod untouched), then the release, then QA's live smoke against prod (red: exit 1 while S is
-        live, and wt deploy's own undo puts the previous live commit back). A red is never run again.
-        Between staging and prod it runs RollCall's owner-action gate (rollcall_owner_gate) on the staging
-        image built at S: a block or a cannot-judge is exit 1 with prod untouched.
-        --kind undo runs none of these, so an undo stays fast.
+        --kind deploy builds one candidate image (Shine e645366 Fix 3): inside deploy_prod's lock, after its
+        order guard and before anything is changed, the tier-prod image is built once at S, its id is read
+        and checked to say S, and RollCall's owner-action gate (rollcall_owner_gate) runs on that id. A
+        build failure, a mismatch, a block or a cannot-judge is exit 1 with prod untouched. Past the gate,
+        deploy_prod backs up, puts exactly that image id live (`standee up --no-build`, no rebuild, no
+        retag of another image), migrates, checks health and undoes itself as before. No staging copy is
+        put and no browser smoke runs here: the standing staging copy and QA's checks once a release is
+        live are their own (RollCall asks for QA's pass).
+        --kind undo builds and gates nothing, so an undo stays fast.
 
 `wt deploy` (agent-tools lib/deploy, `repos.rollcall.deploy` in agent-tools wt.yaml, docs/wt-deploy.md)
 decides when and what goes live: the two-minute quiet window, batching, skipped commits, CI verdicts, the
@@ -29,7 +31,7 @@ What this adds for RollCall, and nothing more:
     EPD_PROD_HOME, so the nightly `standee backup` (which copies them from where the environment was last
     stood up) keeps finding the live master key and book;
   * the release: epd_loop.release_prod with the clone as EPD_REPO_CHECKOUT and the live home, its output
-    passed through.
+    passed through, given owner_action_gate as its candidate gate for --kind deploy.
 
 The live data comes by absolute path (EPD_PROD_HOME, rollcall's deploy/compose.live.yaml): the standee env
 rollcall-prod, its container and port 8020, /home/shinelay/rollcall/var at /data and
@@ -44,10 +46,8 @@ import contextlib
 import fcntl
 import os
 import re
-import signal
 import subprocess
 import sys
-import threading
 import time
 from pathlib import Path
 
@@ -73,27 +73,12 @@ DEPLOY_BUSY = 75
 DEPLOY_REFUSED = 76
 #: epd_loop.DEPLOY_ALREADY_LIVE: the commit asked for is the live one; nothing changed.
 DEPLOY_ALREADY_LIVE = 77
+#: epd_loop.DEPLOY_STOPPED: the candidate did not build, is not S, or its gate did not pass; nothing changed.
+DEPLOY_STOPPED = 78
 KINDS = ("deploy", "undo")
 #: This CLI's --kind -> epd_loop.deploy_prod's kind (forward: the order guard applies; undo: may go back).
 RELEASE_KIND = {"deploy": "forward", "undo": "undo"}
 SHA = re.compile(r"^[0-9a-f]{40}$")
-#: The standing staging copy (agent-tools lib/staging, wt.yaml repos.rollcall.staging; Systems #130).
-STAGING_PUT = ("rollcall-staging", "put")
-STAGING_URL = "http://127.0.0.1:8030"
-STAGING_CONTAINER = "rollcall-staging-rollcall-1"
-#: The image `rollcall-staging put S` builds and serves: the candidate the owner-action gate runs.
-STAGING_IMAGE = "rollcall:rollcall-staging"
-PROD_URL = "http://127.0.0.1:8020"
-PROD_CONTAINER = "rollcall-prod-rollcall-1"
-#: Staging's QA logins have the seed's password: ROLLCALL_SEED_PASSWORD when the copy was given one, else the
-#: seed's own default, read inside the container from the code that seeded it (never copied here).
-STAGING_PASSWORD = ("python", "-c", "import os, sys; from rollcall.practice.seed.base import DEFAULT_PASSWORD as d; "
-                    "sys.stdout.write(os.environ.get('ROLLCALL_SEED_PASSWORD') or d)")
-#: Prod's are the live secret in the container's environment; no default.
-PROD_PASSWORD = ("printenv", "ROLLCALL_QA_PASSWORD")
-STAGING_CEILING_S = 30 * 60
-SMOKE_CEILING_S = 20 * 60
-CEILING_EXIT = 124
 
 
 class CheckoutProblem(RuntimeError):
@@ -118,10 +103,11 @@ def git(*args: str, cwd: Path | None = None) -> str:
 
 def run_release(sha: str, kind: str, reason: str) -> tuple[int, str]:
     """epd_loop.release_prod(sha, kind=RELEASE_KIND[kind], reason=reason) from CHECKOUT, its output passed
-    through; (exit code, why it ended)."""
+    through; (exit code, why it ended). --kind deploy gives it owner_action_gate as the candidate gate."""
     env = dict(os.environ, EPD_REPO_CHECKOUT=str(CHECKOUT), EPD_PROD_HOME=str(PROD_HOME))
-    code = ("import sys, epd_loop; "
-            "epd_loop.release_prod(sys.argv[1], kind=sys.argv[2], reason=sys.argv[3])")
+    code = ("import sys, epd_loop, rollcall_cd_deploy; "
+            "epd_loop.release_prod(sys.argv[1], kind=sys.argv[2], reason=sys.argv[3], "
+            "gate=rollcall_cd_deploy.owner_action_gate if sys.argv[2] == 'forward' else None)")
     p = subprocess.Popen([sys.executable, "-c", code, sha, RELEASE_KIND[kind], reason],
                          cwd=BIN, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     tail: collections.deque[str] = collections.deque(maxlen=40)
@@ -135,44 +121,6 @@ def run_release(sha: str, kind: str, reason: str) -> tuple[int, str]:
     errors = [t for t in tail if "ERROR:" in t]
     why = (errors[-1].split("ERROR:", 1)[1].strip() if errors else (tail[-1] if tail else "no output"))
     return code, why
-
-
-def run_step(argv: list[str], *, env: dict[str, str] | None = None, ceiling_s: float) -> tuple[int, list[str]]:
-    """Run `argv` in CHECKOUT, its output passed through; (exit code, its last 40 non-empty lines).
-    Past `ceiling_s` its process group is killed and the code is CEILING_EXIT."""
-    p = subprocess.Popen(argv, cwd=CHECKOUT, env=env, text=True, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, start_new_session=True)
-    tail: collections.deque[str] = collections.deque(maxlen=40)
-    stopped = threading.Event()
-
-    def stop() -> None:
-        stopped.set()
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(p.pid, signal.SIGKILL)
-
-    timer = threading.Timer(ceiling_s, stop)
-    timer.start()
-    try:
-        assert p.stdout is not None
-        for line in p.stdout:
-            sys.stdout.write(line)
-            sys.stdout.flush()
-            if line.strip():
-                tail.append(line.strip())
-        code = p.wait()
-    finally:
-        timer.cancel()
-    if stopped.is_set():
-        tail.append(f"{argv[0]} passed its {int(ceiling_s // 60)}-minute ceiling and was stopped")
-        return CEILING_EXIT, list(tail)
-    return code, list(tail)
-
-
-def container_secret(container: str, argv: tuple[str, ...]) -> str:
-    """What `docker exec <container> <argv>` prints, for the process env only: never logged or put on a
-    command line. '' when it fails (the smoke run then says the password is missing)."""
-    r = subprocess.run(["docker", "exec", container, *argv], text=True, capture_output=True, timeout=60)
-    return r.stdout.strip() if r.returncode == 0 else ""
 
 
 @contextlib.contextmanager
@@ -256,43 +204,20 @@ def link_live_files() -> None:
         os.symlink(target, link)
 
 
-# ---------------------------------------------------------------------------- smoke --
+# ----------------------------------------------------------------------------- gate --
 
-def red_lines(tail: list[str]) -> str:
-    """The FAILED/ERROR lines of a smoke run's tail, else its last line."""
-    bad = [t for t in tail if t.startswith(("FAILED", "ERROR")) or " FAIL " in t]
-    return "; ".join(bad[-8:]) if bad else (tail[-1] if tail else "no output")
-
-
-def smoke(command: str, base_url: str, container: str, password_argv: tuple[str, ...]) -> tuple[int, str]:
-    """QA's smoke `command` (a rollcall Makefile target) from CHECKOUT against `base_url`, the QA password from
-    `container`'s environment straight into the run's environment; (exit code, its red lines)."""
-    env = dict(os.environ, ROLLCALL_SMOKE_BASE_URL=base_url,
-               ROLLCALL_QA_PASSWORD=container_secret(container, password_argv))
-    print(f"rollcall_cd_deploy: {command} against {base_url}", flush=True)
-    code, tail = run_step(command.split(), env=env, ceiling_s=SMOKE_CEILING_S)
-    print(f"rollcall_cd_deploy: {command} exit {code}", flush=True)
-    return code, red_lines(tail)
-
-
-def before_prod(sha: str) -> str | None:
-    """Staging put at `sha`, then smoke-before on it; None when green, else why prod is not touched."""
-    print(f"rollcall_cd_deploy: {' '.join(STAGING_PUT)} {sha[:12]}", flush=True)
-    code, tail = run_step([*STAGING_PUT, sha], ceiling_s=STAGING_CEILING_S)
-    print(f"rollcall_cd_deploy: staging put exit {code}", flush=True)
-    if code != 0:
-        return f"staging put of {sha[:12]} exited {code}: {tail[-1] if tail else 'no output'}"
-    code, red = smoke("make smoke-before", STAGING_URL, STAGING_CONTAINER, STAGING_PASSWORD)
-    return None if code == 0 else f"smoke-before on staging exited {code}: {red}"
-
-
-def owner_action_gate(sha: str) -> str | None:
-    """RollCall's owner-action gate on the staging image built at `sha`; None when it passed, else why prod is
-    not touched (a block or a cannot-judge)."""
-    print(f"rollcall_cd_deploy: owner-action gate on {STAGING_IMAGE} at {sha[:12]}", flush=True)
-    result = rollcall_owner_gate.gate(sha, STAGING_IMAGE)
+def owner_action_gate(sha: str, image_id: str) -> str | None:
+    """RollCall's owner-action gate on the one candidate image built at `sha` (by id: the bytes deploy_prod
+    then puts live); None when it passed on exactly that image, else why prod is not touched (a block, a
+    cannot-judge, or a run on any other image). epd_loop.prepare_candidate calls it."""
+    print(f"rollcall_cd_deploy: owner-action gate on the candidate {image_id} at {sha[:12]}", flush=True)
+    result = rollcall_owner_gate.gate(sha, image_id)
     print(f"rollcall_cd_deploy: {result.summary}", flush=True)
-    return None if result.code == rollcall_owner_gate.PASS else result.summary
+    if result.code != rollcall_owner_gate.PASS:
+        return result.summary
+    if result.record.get("image_id") != image_id:
+        return f"the owner-action gate ran on {result.record.get('image_id') or 'no image'}, not the candidate {image_id}"
+    return None
 
 
 # --------------------------------------------------------------------------- deploy --
@@ -316,19 +241,14 @@ def deploy(sha: str, kind: str, reason: str) -> int:
         except CheckoutProblem as e:  # before the release: nothing changed
             print(f"rollcall_cd_deploy: refused: {e}", flush=True)
             return 1
-        if kind == "deploy" and (stop := before_prod(sha) or owner_action_gate(sha)):
-            print(f"rollcall_cd_deploy: release of {sha[:12]} stopped before prod: {stop}; prod was not "
-                  f"touched", flush=True)
-            return 1
+        started = time.monotonic()
         code, why = run_release(sha, kind, reason)
-        if kind == "deploy" and code == 0:
-            live_code, red = smoke("make smoke-live", PROD_URL, PROD_CONTAINER, PROD_PASSWORD)
-            if live_code != 0:  # red: exit 1 naming the last good commit, which wt deploy's undo puts back
-                good = os.environ.get("DEPLOY_LIVE_SHA", "")
-                print(f"rollcall_cd_deploy: smoke-live on prod exited {live_code} after {sha[:12]} went live: "
-                      f"{red}; exit 1, wt deploy's undo puts the last good commit "
-                      f"{good[:12] or '(none known: no undo)'} back", flush=True)
-                return 1
+        print(f"rollcall_cd_deploy: {kind} of {sha[:12]} took {time.monotonic() - started:.0f}s "
+              f"(exit {code})", flush=True)
+    if code == DEPLOY_STOPPED:  # the candidate did not pass: the same exit as a gate stop always had
+        print(f"rollcall_cd_deploy: release of {sha[:12]} stopped before prod: {why}; prod was not touched",
+              flush=True)
+        return 1
     if code == DEPLOY_ALREADY_LIVE:  # what was asked for is live: done, nothing changed
         print(f"rollcall_cd_deploy: {sha[:12]} is live already; nothing was changed", flush=True)
         return 0

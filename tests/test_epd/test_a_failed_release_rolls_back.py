@@ -14,8 +14,10 @@ are a fake prod kept in memory here; what is under test is the order of the step
 
 import io
 import json
+import sqlite3
 import subprocess
 import urllib.error
+from pathlib import Path
 
 import pytest
 
@@ -38,13 +40,44 @@ ALEMBIC_LOG = ("INFO  [alembic.runtime.migration] Context impl SQLiteImpl.\n"
                "INFO  [alembic.runtime.migration] Will assume non-transactional DDL.\n")
 
 
+def make_db(path: Path, revision: str) -> None:
+    """A synthetic live database (WAL, like RollCall's): its alembic revision, three orders, and a cache table
+    most of whose rows were deleted, so the file has free pages a start-up VACUUM gives back."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(path) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE alembic_version (version_num VARCHAR(32) PRIMARY KEY)")
+        conn.execute("INSERT INTO alembic_version VALUES (?)", (revision,))
+        conn.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, symbol TEXT, qty REAL, raw BLOB)")
+        conn.executemany("INSERT INTO orders (symbol, qty, raw) VALUES (?, ?, ?)",
+                         [("SPY", 1.5, b"\x00\x01"), ("QQQ", -2.0, None), ("IWM", 3.25, b"")])
+        conn.execute("CREATE TABLE cuts (id INTEGER PRIMARY KEY, plan TEXT)")
+        conn.execute("CREATE INDEX cuts_plan ON cuts (plan)")
+        conn.executemany("INSERT INTO cuts (plan) VALUES (?)", [(f"plan {i} " + "x" * 300,) for i in range(600)])
+        conn.execute("DELETE FROM cuts WHERE id > 40")
+    conn.close()
+
+
+def vacuum(path: Path) -> None:
+    """What #802's start-up compaction does to the file: every page moved, nothing in it changed."""
+    conn = sqlite3.connect(path)
+    conn.execute("VACUUM")
+    conn.close()
+
+
 class Prod:
-    """The live product as deploy_prod sees it, in memory: what runs, what the database holds, the copies."""
+    """The live product as deploy_prod sees it: what runs, in memory; the database, a real synthetic SQLite
+    file at L.PROD_DB whose alembic_version is the revision the fake alembic reads and writes."""
 
     def __init__(self, L, tmp_path):
         self.L = L
         self.image = OLD                         # the image the live container runs
-        self.db = "r1"                           # the live database's alembic revision
+        make_db(L.PROD_DB, "r1")                 # the live database, at alembic revision r1
+        self.generation = 0                      # bumped whenever a container is (re)created or restarted
+        self.stopped_at = None                   # (image, generation) of the container `docker stop` stopped
+        self.on_start = None                     # what the new code's start-up does to the database, if anything
+        self.start_fails: list[str] = []         # the new code started, then `standee up` failed with this
+        self.record_db_steps = False             # "stop" in the steps (this file's fixture turns it on)
         self.head_of = {OLD: "r1", NEW: "r2"}    # each image's migrations head
         self.right_mount = f"{(L.PROD_HOME / 'var').resolve()}->/data"
         self.mount, self.mount_after_up = self.right_mount, self.right_mount
@@ -77,6 +110,34 @@ class Prod:
 
     def steps(self) -> list[str]:
         return self.ran
+
+    @property
+    def stopped(self) -> bool:
+        """Whether the container is the one `docker stop` stopped: any (re)creation or restart runs again."""
+        return self.stopped_at == (self.image, self.generation)
+
+    @property
+    def db(self) -> str:
+        """The live database's alembic revision, read from the file ('' when there is no file)."""
+        if not self.L.PROD_DB.exists():
+            return ""
+        conn = sqlite3.connect(self.L.PROD_DB)
+        try:
+            return conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
+        finally:
+            conn.close()
+
+    @db.setter
+    def db(self, revision: str) -> None:
+        with sqlite3.connect(self.L.PROD_DB) as conn:
+            conn.execute("UPDATE alembic_version SET version_num = ?", (revision,))
+        conn.close()
+
+    def write(self, symbol: str) -> None:
+        """A write the app accepts: one more order."""
+        with sqlite3.connect(self.L.PROD_DB) as conn:
+            conn.execute("INSERT INTO orders (symbol, qty) VALUES (?, 1)", (symbol,))
+        conn.close()
 
     # -- the commands deploy_prod runs ------------------------------------------------------------
     def sh(self, cmd, cwd=None, check=True, env=None):
@@ -122,6 +183,16 @@ class Prod:
                 return done("", err=f" * [new tag]         {name} -> {name}\n")
             case ["docker", "inspect", _, "--format", "{{.Image}}"]:
                 return done(self.image + "\n") if self.image else done("", 1, "Error: No such object")
+            case ["docker", "inspect", _, "--format", "{{.Id}} {{.State.StartedAt}} {{.State.Running}}"]:
+                if not self.image:
+                    return done("", 1, "Error: No such object")
+                ident = f"{self.image.split(':')[-1][:8]}{self.generation:04d} 2026-12-18T0{self.generation % 10}:00:00Z"
+                return done(f"{ident} {'false' if self.stopped else 'true'}\n")
+            case ["docker", "stop", "-t", _, _]:
+                if self.record_db_steps:
+                    self.ran.append("stop")
+                self.stopped_at = (self.image, self.generation)
+                return done("rollcall-prod-rollcall-1\n")
             case ["docker", "inspect", _, "--format", "{{json .Config.Labels}}"]:
                 if not self.image:
                     return done("", 1, "Error: No such object")
@@ -156,16 +227,24 @@ class Prod:
                 self.up_env.append(env)
                 if lock_taken("up"):
                     return done("", 1, LOCK_BUSY)
-                if self.up_fails:  # standee puts the images that ran before back itself
+                if self.up_fails:  # failed before the new code started; standee puts what ran back itself
                     return done("", 1, self.up_fails.pop(0) + "\n✗ up failed: rolled back to the previous images")
+                self.generation += 1  # the new container starts (and its start-up runs on the live file)
+                if self.on_start:
+                    self.on_start(self.L.PROD_DB)
+                if self.start_fails:  # it did not come up: standee recreates the previous images itself
+                    self.generation += 1
+                    return done("", 1, self.start_fails.pop(0) + "\n✗ up failed: rolled back to the previous images")
                 self.image, self.mount = NEW, self.mount_after_up
                 return done("env  rollcall-prod\nurl  https://rollcall.wai2shine.com\n")
             case ["standee", "rollback", _]:
                 self.ran.append("rollback")
                 self.image, self.mount = OLD, self.right_mount
+                self.generation += 1
                 return done("rolled back rollcall-prod\n")
             case ["standee", "restart", _]:
                 self.ran.append("restart")
+                self.generation += 1
                 return done("")
             case ["docker", "exec", _, "sh", "-c", script]:
                 return self.alembic(script.removeprefix("cd /app && alembic "), done)
@@ -195,6 +274,8 @@ class Prod:
 
     def api_health(self):
         self.ran.append("health")
+        if self.stopped:
+            return "/api/health did not answer ([Errno 111] Connection refused)"
         return "/api/health says ok=False, db_ok=False" if self.image in self.unhealthy else None
 
     def health_commit(self):
@@ -219,6 +300,12 @@ def prod(L, tmp_path, monkeypatch):
     monkeypatch.setattr(L, "release_time", lambda: L.dt.datetime(2026, 11, 5, 20, 31, 7, tzinfo=L.dt.UTC))
     monkeypatch.setattr(L.time, "sleep", p.sleep)
     monkeypatch.setattr(L, "HEALTH_TRIES", 3)
+    # the pre-start copy is real (rollcall_release_db on the synthetic file); its steps are named here
+    p.record_db_steps = True
+    rdb = L.release_db()
+    take, restore = rdb.take, rdb.restore
+    monkeypatch.setattr(rdb, "take", lambda *a, **kw: p.ran.append("snapshot") or take(*a, **kw))
+    monkeypatch.setattr(rdb, "restore", lambda *a, **kw: p.ran.append("restore db") or restore(*a, **kw))
     return p
 
 
@@ -246,17 +333,19 @@ def test_a_release_migrates_the_database_and_checks_it_is_healthy(L, prod, capsy
     died, said = release(L, capsys)
     assert not died, said
     assert (prod.image, prod.db) == (NEW, "r2")
-    # the second backup is the copy a failed migration would be restored from
-    assert prod.steps() == ["backup", "up", "mounts", "url", "backup", "upgrade", "health"]
+    # the standee copy before the release; this attempt's pre-start copy (ops #827); then the new code
+    assert prod.steps() == ["backup", "snapshot", "up", "mounts", "url", "backup", "upgrade", "health"]
     assert "migrated the live database: r1 -> r2" in said
     assert f"release of {REF[:12]} is live and healthy" in said
+    assert "pre-start copy of" in said and "quick_check ok" in said
+    assert list(L.RELEASE_DB_STORE.iterdir()) == []  # live and healthy: the attempt's copy is not kept
 
 
 def test_a_release_with_nothing_to_migrate_takes_no_second_copy(L, prod, capsys):
     prod.head_of[NEW] = "r1"
     died, said = release(L, capsys)
     assert not died, said
-    assert prod.steps() == ["backup", "up", "mounts", "url", "health"]
+    assert prod.steps() == ["backup", "snapshot", "up", "mounts", "url", "health"]
     assert "database already at head (r1): no migration to run" in said
 
 
@@ -264,38 +353,67 @@ def test_a_registry_hiccup_is_tried_again_and_the_release_goes_on(L, prod, capsy
     prod.up_fails = [DOCKER_HUB, DOCKER_HUB]
     died, said = release(L, capsys)
     assert not died, said
-    assert prod.steps() == ["backup", "up", "up", "up", "mounts", "url", "backup", "upgrade", "health"]
+    assert prod.steps() == ["backup", "snapshot", "up", "up", "up", "mounts", "url", "backup", "upgrade", "health"]
     assert prod.slept == [20, 40]
     assert "registry or network error (TLS handshake timeout); trying again in 20s (try 2 of 4)" in said
     assert (prod.image, prod.db) == (NEW, "r2")
 
 
 # ---- a failure puts the release before back -------------------------------------------------------
+#
+# Since ops #827 the database goes back from this attempt's pre-start copy, exactly, and only when the
+# write fence holds: the app stopped, nothing holds the file, and it holds exactly what the copy holds.
+# A migration that changed the database (in part or in full) is a change the fence cannot tell from a
+# write the new code accepted, so it is left for a decision by hand: UNDO INCOMPLETE, never healthy.
+
+UNDO_BACK = ["stop", "restore db", "rollback", "mounts", "health"]
 
 
-@pytest.mark.parametrize("upgrade", ["fails", "fails-halfway"])
-def test_a_failed_migration_puts_the_database_and_the_images_back(L, prod, capsys, upgrade):
-    prod.upgrade = upgrade
+def test_a_migration_that_failed_without_changing_anything_is_put_back_exactly(L, prod, capsys):
+    prod.upgrade = "fails"
     died, said = release(L, capsys)
     assert died
     assert (prod.image, prod.db) == (OLD, "r1")
-    # the database first, from the copy taken just before the migration, while a container runs to
-    # take it; then the old images, which start fresh on it; then the result is checked
-    assert prod.steps() == ["backup", "up", "mounts", "url", "backup", "upgrade",
-                            "restore 2", "rollback", "mounts", "health"]
+    # the app stopped, the fence proved, the copy put back, then the old images, which start fresh on it
+    assert prod.steps() == ["backup", "snapshot", "up", "mounts", "url", "backup", "upgrade", *UNDO_BACK]
     assert "failed while migrating the database from r1 to r2: `alembic upgrade head` exited 1" in said
     assert "duplicate column name: roll_window" in said
-    assert "Undone: rolled back to the previous images (aaaaaaaaaaaa); database restored from" in said
+    assert "Undone: database restored from" in said and "this attempt's pre-start copy" in said
+    assert "rolled back to the previous images (aaaaaaaaaaaa)" in said
     assert "Prod now: healthy" in said
 
 
+def test_a_migration_that_failed_halfway_is_not_restored_over_and_says_so(L, prod, capsys):
+    prod.upgrade = "fails-halfway"
+    died, said = release(L, capsys)
+    assert died
+    assert prod.steps() == ["backup", "snapshot", "up", "mounts", "url", "backup", "upgrade",
+                            "stop", "rollback", "mounts", "health"]
+    assert (prod.image, prod.db) == (OLD, "r1b")  # left as the failed release left it
+    assert "UNDO INCOMPLETE" in said and "the database is NOT restored" in said
+    assert "differs from the copy in table alembic_version" in said
+    assert f"the copy taken just before the migration is {prod.backups[1][0]}" in said
+    assert "Prod now: NOT HEALTHY" in said and "the database is not proven to be the pre-start copy" in said
+
+
+def test_a_migrated_release_that_is_not_healthy_keeps_its_database_for_a_decision(L, prod, capsys):
+    prod.unhealthy.add(NEW)
+    died, said = release(L, capsys)
+    assert died
+    assert (prod.image, prod.db) == (OLD, "r2")
+    assert prod.steps() == ["backup", "snapshot", "up", "mounts", "url", "backup", "upgrade", "health", "health",
+                            "health", "stop", "rollback", "mounts", "health"]
+    assert "failed while checking the release is healthy: /api/health says ok=False, db_ok=False (3 tries)" in said
+    assert "UNDO INCOMPLETE" in said and "Prod now: NOT HEALTHY" in said
+
+
 def test_a_release_that_is_not_healthy_is_put_back(L, prod, capsys):
+    prod.head_of[NEW] = "r1"  # nothing to migrate: the fence holds
     prod.unhealthy.add(NEW)
     died, said = release(L, capsys)
     assert died
     assert (prod.image, prod.db) == (OLD, "r1")
-    assert prod.steps() == ["backup", "up", "mounts", "url", "backup", "upgrade", "health", "health", "health",
-                            "restore 2", "rollback", "mounts", "health"]
+    assert prod.steps() == ["backup", "snapshot", "up", "mounts", "url", "health", "health", "health", *UNDO_BACK]
     assert "failed while checking the release is healthy: /api/health says ok=False, db_ok=False (3 tries)" in said
     assert "Prod now: healthy" in said
 
@@ -304,7 +422,7 @@ def test_a_migration_that_leaves_the_database_short_of_head_is_put_back(L, prod,
     prod.upgrade = "does-nothing"
     died, said = release(L, capsys)
     assert died
-    assert prod.steps()[-4:] == ["restore 2", "rollback", "mounts", "health"]
+    assert prod.steps()[-5:] == UNDO_BACK
     assert "the database is at r1 but the code's head is r2" in said
     assert (prod.image, prod.db) == (OLD, "r1")
 
@@ -313,12 +431,13 @@ def test_a_build_that_breaks_is_not_tried_again_and_nothing_is_migrated(L, prod,
     prod.up_fails = [BUILD_BROKE]
     died, said = release(L, capsys)
     assert died
-    # standee already put the images that ran before back: nothing to roll back, nothing to restore
-    assert prod.steps() == ["backup", "up", "mounts", "health"]
+    # standee kept the images that ran before running: the new code never started, nothing to put back
+    assert prod.steps() == ["backup", "snapshot", "up", "mounts", "health"]
     assert prod.slept == []
     assert "failed while starting the new images (`standee up`): `standee up` exited 1" in said
-    assert "database left as it was (no migration had run)" in said
+    assert "database left as it was (the new code never started" in said
     assert (prod.image, prod.db) == (OLD, "r1")
+    assert "Prod now: healthy" in said
 
 
 def test_the_tries_stop_after_three_and_the_release_is_called_off(L, prod, capsys):
@@ -330,11 +449,11 @@ def test_the_tries_stop_after_three_and_the_release_is_called_off(L, prod, capsy
     assert "on try 4 of 4 (registry or network: TLS handshake timeout)" in said
 
 
-def test_a_release_that_lost_the_database_mount_is_rolled_back_without_touching_the_database(L, prod, capsys):
+def test_a_release_that_lost_the_database_mount_is_rolled_back_and_its_database_proved_unchanged(L, prod, capsys):
     prod.mount_after_up = "/tmp/elsewhere/var->/data"
     died, said = release(L, capsys)
     assert died
-    assert prod.steps() == ["backup", "up", "mounts", "rollback", "mounts", "health"]
+    assert prod.steps() == ["backup", "snapshot", "up", "mounts", *UNDO_BACK]
     assert "is not mounting" in said and "Prod now: healthy" in said
     assert prod.mount == prod.right_mount
 
@@ -343,20 +462,27 @@ def test_a_url_that_never_answers_is_rolled_back(L, prod, capsys):
     prod.url_dead = True
     died, said = release(L, capsys)
     assert died
-    assert prod.steps() == ["backup", "up", "mounts", "url", "rollback", "mounts", "health"]
+    assert prod.steps() == ["backup", "snapshot", "up", "mounts", "url", *UNDO_BACK]
     assert "failed while waiting for https://rollcall.wai2shine.com to answer" in said
     assert prod.image == OLD
 
 
-def test_an_undo_that_cannot_restore_the_database_says_so_and_how(L, prod, capsys):
-    prod.upgrade, prod.restore_ok = "fails-halfway", False
+def test_an_undo_that_cannot_restore_the_database_says_so_and_how(L, prod, capsys, monkeypatch):
+    rdb = L.release_db()
+
+    def copy_fails(src, dst):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(rdb.shutil, "copyfile", copy_fails)
+    prod.url_dead = True
     died, said = release(L, capsys)
     assert died
-    assert prod.steps() == ["backup", "up", "mounts", "url", "backup", "upgrade",
-                            "restore 2", "rollback", "restore 2", "mounts", "health"]
+    assert prod.steps() == ["backup", "snapshot", "up", "mounts", "url", "stop", "restore db", "rollback",
+                            "mounts", "health"]
     assert "UNDO INCOMPLETE" in said
-    assert f"the database is NOT restored: run `standee backup rollcall-prod --restore {prod.backups[1][0]} --yes`" in said
-    assert "Prod now: NOT HEALTHY: the database is at r1b but the code's head is r1" in said
+    assert "the database restore did NOT complete (staging the copy beside" in said
+    assert "No space left on device" in said and "the live files are as they were" in said
+    assert "Prod now: NOT HEALTHY: the database is not proven to be the pre-start copy" in said
 
 
 # ---- one deploy at a time, and only onto the live data ---------------------------------------------
@@ -576,12 +702,14 @@ def test_release_prod_announces_every_real_deploy_and_skips_pre_change_refusals(
     announced.clear()
     prod.image = OLD
     prod.db = "r1"
+    prod.head_of[NEW] = "r1"  # nothing migrated: the write fence holds and the database goes back exactly
     prod.unhealthy.add(NEW)
     with pytest.raises(SystemExit):
         L.release_prod(REF, kind="forward", reason="bad release")
     assert len(announced) == 1
     assert announced[-1]["outcome"] == "failed_self_undone"
     assert announced[-1]["health"] == "ok"
+    prod.head_of[NEW] = "r2"
 
     # 5. UNDO INCOMPLETE announces undo_incomplete and re-raises SystemExit
     announced.clear()

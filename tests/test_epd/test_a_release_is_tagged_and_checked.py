@@ -163,7 +163,7 @@ def test_with_no_live_container_the_order_is_not_checked(L, prod, capsys):
     prod.image = ""
     code, said = release_code(L, capsys)
     assert prod.asked_ancestor == [] and "order guard: no running commit known" in said
-    assert prod.steps()[:2] == ["backup", "up"]
+    assert prod.steps()[:3] == ["backup", "snapshot", "up"]
 
 
 def test_a_kind_other_than_forward_or_undo_or_a_short_ref_is_refused(L, prod, capsys):
@@ -190,7 +190,7 @@ def test_a_container_whose_standee_label_is_another_commit_is_undone(L, prod, ca
     prod.labels_of[NEW] = {"standee.commit": "deadbeef0000", REVISION: REF}
     died, said = release(L, capsys)
     assert died and prod.image == OLD
-    assert prod.steps() == ["backup", "up", "mounts", "rollback", "mounts", "health"]
+    assert prod.steps() == ["backup", "snapshot", "up", "mounts", "stop", "restore db", "rollback", "mounts", "health"]
     assert "failed while checking the code that started is the commit shipped" in said
     assert "standee.commit label is deadbeef0000, not c0ffee123456" in said and "Prod now: healthy" in said
     assert prod.local_tags == {}
@@ -208,7 +208,8 @@ def test_an_app_reporting_another_commit_is_undone_before_any_migration(L, prod,
     prod.commit_of[NEW] = "d" * 40
     died, said = release(L, capsys)
     assert died and prod.image == OLD and prod.db == "r1"
-    assert prod.steps() == ["backup", "up", "mounts", "url", "rollback", "mounts", "health"]
+    assert prod.steps() == ["backup", "snapshot", "up", "mounts", "url", "stop", "restore db", "rollback", "mounts",
+                            "health"]
     assert "failed while checking the app that answers is the commit shipped" in said
     assert f"/api/health reports commit {'d' * 40}, not {REF}" in said
 
@@ -273,7 +274,7 @@ def test_a_backup_that_finds_standees_lock_taken_waits_and_goes_on(L, prod, caps
     prod.lock_busy["backup"] = 3
     died, said = release(L, capsys)
     assert not died, said
-    assert prod.steps()[:5] == ["backup"] * 4 + ["up"]
+    assert prod.steps()[:6] == ["backup"] * 4 + ["snapshot", "up"]
     assert prod.slept == [30, 30, 30]
     assert "the backup before the release: another standee command holds standee's lock; trying again in 30s" in said
 
@@ -283,7 +284,7 @@ def test_an_up_that_finds_standees_lock_taken_waits_without_using_its_tries(L, p
     prod.up_fails = [fake.DOCKER_HUB]
     died, said = release(L, capsys)
     assert not died, said
-    assert prod.steps()[:5] == ["backup", "up", "up", "up", "up"]
+    assert prod.steps()[:6] == ["backup", "snapshot", "up", "up", "up", "up"]
     assert prod.slept == [30, 30, 20]  # the registry's waits stay their own
     assert prod.image == NEW
 

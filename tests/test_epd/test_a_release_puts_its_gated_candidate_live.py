@@ -280,23 +280,40 @@ def test_a_backup_that_fails_before_the_swap_changes_nothing(L, prod, gate, caps
     assert (prod.image, prod.env_tag, prod.rollback_to) == (OLD, OLD, OLDER)
 
 
-@pytest.mark.parametrize("upgrade", ["fails", "fails-halfway"])
-def test_a_failed_migration_restores_the_database_and_rolls_back_to_what_ran(L, prod, gate, capsys, upgrade):
-    prod.upgrade = upgrade
+def test_a_failed_migration_that_changed_nothing_goes_back_to_the_pre_start_copy(L, prod, gate, capsys):
+    prod.upgrade = "fails"
     code, said = release(L, capsys, gate)
     assert code == 1
-    assert prod.steps() == [*SWAP, "backup", "upgrade", "restore 2", "rollback", "mounts", "health"]
+    assert prod.steps() == [*SWAP, "backup", "upgrade", "rollback", "mounts", "health"]
     assert (prod.image, prod.db) == (OLD, "r1")  # standee's rollback is what ran, not the one before it
-    assert "Undone: rolled back to the previous images (aaaaaaaaaaaa); database restored from" in said
+    assert "Undone: database restored from" in said and "this attempt's pre-start copy" in said
+    assert "rolled back to the previous images (aaaaaaaaaaaa)" in said
     assert "Prod now: healthy" in said
 
 
+def test_a_migration_that_failed_halfway_is_rolled_back_to_what_ran_but_not_restored_over(L, prod, gate, capsys):
+    prod.upgrade = "fails-halfway"  # ops #827: a change the write fence cannot tell from an accepted write
+    code, said = release(L, capsys, gate)
+    assert code == 1
+    assert prod.steps() == [*SWAP, "backup", "upgrade", "rollback", "mounts", "health"]
+    assert (prod.image, prod.db) == (OLD, "r1b")
+    assert "UNDO INCOMPLETE" in said and "Prod now: NOT HEALTHY" in said
+
+
 def test_an_unhealthy_candidate_is_put_back(L, prod, gate, capsys):
+    prod.head_of[CAND] = "r1"  # nothing migrated: the write fence holds
     prod.unhealthy.add(CAND)
     code, said = release(L, capsys, gate)
     assert code == 1 and (prod.image, prod.db) == (OLD, "r1")
-    assert prod.steps()[-4:] == ["restore 2", "rollback", "mounts", "health"]
+    assert prod.steps()[-3:] == ["rollback", "mounts", "health"]
     assert "/api/health says ok=False" in said and "Prod now: healthy" in said
+
+
+def test_an_unhealthy_migrated_candidate_is_rolled_back_but_its_database_kept_for_a_decision(L, prod, gate, capsys):
+    prod.unhealthy.add(CAND)
+    code, said = release(L, capsys, gate)
+    assert code == 1 and (prod.image, prod.db) == (OLD, "r2")
+    assert "UNDO INCOMPLETE" in said and "Prod now: NOT HEALTHY" in said
 
 
 def test_a_swap_that_did_not_start_the_candidate_is_undone(L, prod, gate, capsys):

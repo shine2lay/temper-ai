@@ -36,7 +36,7 @@ role tests and lands a change.
 | `systems` | System engineering | Claims, worktrees, portable container git stages (`code_checkout`, `code_save`, `code_land`, [docs/code-checkout-save-land.md](code-checkout-save-land.md)), test stacks, deploys, cleanup, shipping, the probe, the leftover audit, RollCall's release hook for `wt deploy` (master goes live two minutes after the last land, one release at a time, [below](#rollcalls-continuous-deployer)), temper-ci (the commit status, the live check after each deploy with the owner's controls tried on quiet $0 runs, and its revert), the zero-cost smoke workflows, the gate's shared test Postgres (scripts/test-postgres.sh and tests/pgtier.py's per-run schemas; the TIER list stays open to anyone adding tests), and the hook's and ad-hoc pytest's entry to the shared machine test pool (tests/machine_slot.py, docs/testing.md; wt slot itself belongs to Ops). |
 | `security` | Security | The build's security read and its diff scan, and the security reviewer of `code_review`. |
 | `data` | Data & analytics | The measure stage, the stage scorecard and its judge, the walk report, and the plan stage's numbers engineer. |
-| `docs` | Docs | The knowledge-folder check (`.temper/`) and capability maps; next, a docs grader, a doc step for builds, changelogs. |
+| `docs` | Docs (archived 2026-12-24) | Nothing. `product` now owns the knowledge-folder check (`.temper/`), the capability maps and this page. |
 
 Two owners are not departments:
 
@@ -255,7 +255,7 @@ machine).
 
 Still to build: a grader for launch notes (marketing), the walks and the UI
 (design), the frontend side of a build (frontend), seeded flaws for the
-security read (security), and docs (docs).
+security read (security), and docs (product).
 
 A script step can check which files its own run's agents went near:
 `GET http://server:8420/api/runs/{{ run_id }}/tool-calls` lists every tool call
@@ -368,7 +368,7 @@ Paths are under `configs/`. *agent (script)* is an agent that runs a script
 instead of a model; *script* is a helper in a `bin/` folder (`epd/bin/`,
 `validation/bin/`).
 
-### product (116)
+### product (121)
 
 | Config | Kind |
 |---|---|
@@ -488,6 +488,11 @@ instead of a model; *script* is a helper in a `bin/` folder (`epd/bin/`,
 | `product/bin/visibility_assets/probe.py` | script |
 | `product/bin/visibility_assets/fixture.txt` | fixture |
 | `product/bin/tests/test_server_run.py` | helper tests |
+| `epd/bin/capabilities.py` | script |
+| `epd/bin/fastapi_router_bindings.py` | static local-router binding resolver used by `capabilities.py` |
+| `epd/bin/kb_check.py` | script |
+| `epd/bin/kb_refresh.py` | report-only reference classification CLI; `--write` never writes. Product, unused, may be removed |
+| `epd/bin/kb_reference_history.py` | read-only Git rename evidence used by `kb_refresh.py`. Product, unused, may be removed |
 
 Product execution: [shared runs and local candidates](product-runs.md). Deployed live names
 still load from master. Product trials instead register a transitive, uniquely namespaced
@@ -800,16 +805,6 @@ change Project 2's `first_app_shared.host_row`. Tests:
 | `epd/agents/epd_measure.yaml` | agent |
 | `epd/agents/epd_plan_numbers.yaml` | agent |
 | `epd/agents/epd_report.yaml` | agent |
-
-### docs (4)
-
-| Config | Kind |
-|---|---|
-| `epd/bin/capabilities.py` | script |
-| `epd/bin/fastapi_router_bindings.py` | static local-router binding resolver used by `capabilities.py` |
-| `epd/bin/kb_check.py` | script |
-| `epd/bin/kb_refresh.py` | report-only reference classification CLI; `--write` never writes |
-| `epd/bin/kb_reference_history.py` | read-only Git rename evidence used by `kb_refresh.py` |
 
 ### RollCall (24)
 

@@ -2,7 +2,6 @@
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11+-green.svg)](https://python.org)
-[![CI](https://github.com/shine2lay/temper-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/shine2lay/temper-ai/actions/workflows/ci.yml)
 [![Version](https://img.shields.io/badge/Version-0.1.0-orange.svg)](pyproject.toml)
 
 > **Early Access (v0.1.0)** — Temper AI is under active development and not production-ready. It is designed for **local development and self-hosted use only**. Do not expose to the public internet. See [Security Note](#security-note) for details.

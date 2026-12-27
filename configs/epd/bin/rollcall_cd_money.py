@@ -12,6 +12,11 @@ The list (RollCall owns it) has two parts:
   [qa] walks         a failing step of ci.yml's qa job is money when its command runs qa/<walk>.py or its step
                      name contains the entry, whatever the case
 
+One step can run every walk (scripts/run_qa_shards.py). Its log ends in a table, one line per walk with its title;
+scripts/qa_shard_plan.py at the same commit says which file a title runs. A red money walk read there is named in the
+answer's `walks`, beside `critical`, which it does not change. A table that is missing, cut off or can't be matched to
+the plan is "unknown".
+
 How a failing backend test is matched (hypothesis H-CD-MONEY-MATCH-1, Systems #98, 2026-11-05):
   Wrong with the obvious way: rollcall's import graph (scripts/backend_import_graph.py, the one ci.yml's push
   selection uses) answers "which tests can reach this module", and through conftest.py and imports inside
@@ -43,6 +48,8 @@ from types import ModuleType
 
 LIST_PATH = "scripts/money-tests.toml"
 CI_WORKFLOW_PATH = ".github/workflows/ci.yml"
+SHARD_SCRIPT = "scripts/run_qa_shards.py"  # one step, every walk
+SHARD_PLAN_PATH = "scripts/qa_shard_plan.py"  # which walk's title runs which file
 TESTS_PACKAGE = "tests"
 CONFTEST_LEAF = "conftest"
 GH_REPO = "shine2lay/rollcall"
@@ -52,6 +59,11 @@ ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 STAMP = re.compile(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ?")
 TEST_LINE = re.compile(r"^(?:FAILED|ERROR) (\S+)")
 STEP_ERROR = "##[error]Process completed with exit code"
+TABLE_HEAD = "== job qa: shard summary =="
+TABLE_ROW = re.compile(r"^  (pass|stopped|not run|exit -?\d+) +(?:[\d.]+s  )?(\S.*?)(?:  \(waited \d+s to run solo\))?$")
+TABLE_END = re.compile(r"^total .*; (?:FAILED|every shard passed)$")
+WALK_START = re.compile(r"^\[([^\]]+)\] step \d+/\d+ START (.+?)(?: \(solo, waited \d+s\))?$")
+WALK_TOO_BUSY = re.compile(r"^\[([^\]]+)\] +MACHINE TOO BUSY, NOT JUDGED\b")
 
 
 class MoneyListError(ValueError):
@@ -249,6 +261,21 @@ class MoneyCheck:
                 return walk
         return None
 
+    def walk_commands(self, head: str) -> dict[str, str]:
+        """Each walk's title -> the command it runs, by the shard plan at `head`. The plan is a short python file
+        that only builds this list (some titles are made in a loop), so it is run, not read."""
+        if SHARD_PLAN_PATH not in self._files(head, "scripts/"):
+            raise MoneyListError(f"no {SHARD_PLAN_PATH} at {head[:12]}")
+        module = ModuleType("rollcall_cd_qa_shard_plan")
+        sys.modules[module.__name__] = module  # dataclasses look their module up there
+        try:
+            exec(compile(self._read(head, [SHARD_PLAN_PATH])[SHARD_PLAN_PATH], SHARD_PLAN_PATH, "exec"), module.__dict__)
+            return {step.name: " ".join(step.argv) for steps in module.SHARDS.values() for step in steps}
+        except Exception as err:  # noqa: BLE001 -- whatever is wrong with the plan, the answer says it can't be used
+            raise MoneyListError(f"{SHARD_PLAN_PATH} at {head[:12]} can't be used: {type(err).__name__}") from None
+        finally:
+            sys.modules.pop(module.__name__, None)
+
     def unmatched(self, head: str, money: MoneyList) -> list[str]:
         """Entries of the list that name nothing at `head`: a module pattern matching no module, a walk with no
         qa/<walk>.py and no ci.yml step name holding it. The list still works; the entry is dead weight."""
@@ -308,12 +335,42 @@ def gh_failed_log(
 
 
 @dataclass
+class WalkTable:
+    """The table that ends the step running every walk."""
+
+    rows: list[tuple[str, str]] = field(default_factory=list)  # outcome ("pass", "exit 1", "stopped", "not run"), title
+    whole: bool = False  # its last line was there, and every line was understood
+    too_busy: dict[str, int] = field(default_factory=dict)  # title -> checks not judged because the machine was busy
+    _inside: bool = False
+    _odd: bool = False
+    _walking: dict[str, str] = field(default_factory=dict)  # shard -> the walk it is in
+
+    def read(self, line: str) -> None:
+        """The next line of job qa's log."""
+        if line == TABLE_HEAD:
+            self.rows, self.whole, self._inside, self._odd = [], False, True, False
+        elif self._inside:
+            if TABLE_END.match(line):
+                self.whole, self._inside = not self._odd, False
+            elif match := TABLE_ROW.match(line):
+                self.rows.append((match.group(1), match.group(2)))
+            elif line.startswith("  "):
+                self._odd = True
+        elif match := WALK_START.match(line):
+            self._walking[match.group(1)] = match.group(2)
+        elif (match := WALK_TOO_BUSY.match(line)) and match.group(1) in self._walking:
+            title = self._walking[match.group(1)]
+            self.too_busy[title] = self.too_busy.get(title, 0) + 1
+
+
+@dataclass
 class Failure:
     job: str
     step: str
     command: str = ""
     tests: list[str] = field(default_factory=list)
     stopped: bool = False
+    table: WalkTable | None = None  # of the step that runs every walk, and only of that one
 
 
 @dataclass
@@ -321,6 +378,7 @@ class JobLog:
     commands: dict[str, str] = field(default_factory=dict)  # step column -> its first "Run ..." command
     failing_command: str = ""  # the command open when "Process completed with exit code" was logged
     tests: list[str] = field(default_factory=list)
+    table: WalkTable = field(default_factory=WalkTable)
 
 
 @dataclass
@@ -328,6 +386,7 @@ class Money:
     state: str  # yes, no, unknown
     why: str
     ids: list[str] = field(default_factory=list)
+    walks: list[dict[str, object]] = field(default_factory=list)  # red money walks from the table: walk, title, too_busy
 
 
 def parse_failed_log(text: str) -> dict[str, JobLog]:
@@ -341,6 +400,8 @@ def parse_failed_log(text: str) -> dict[str, JobLog]:
         job, step, rest = parts
         content = ANSI.sub("", STAMP.sub("", rest.lstrip("\ufeff")))
         log = logs.setdefault(job, JobLog())
+        if job == QA_JOB:
+            log.table.read(content)
         if content.startswith("##[group]Run "):
             command = content[len("##[group]Run "):].strip()
             current[job] = command
@@ -358,6 +419,10 @@ def job_started(job: dict) -> bool:
     return any(s.get("conclusion") not in (None, "", "skipped") for s in job.get("steps") or [])
 
 
+def _runs_every_walk(step_name: str, command: str = "") -> bool:
+    return SHARD_SCRIPT in command or ("walks" in step_name.lower() and "qa/" not in command)
+
+
 def failures_of(jobs: Sequence[dict], log_text: str) -> list[Failure]:
     """One Failure per failing (or stopped) step; a failed job with no step that ran is one Failure too."""
     logs = parse_failed_log(log_text)
@@ -370,8 +435,11 @@ def failures_of(jobs: Sequence[dict], log_text: str) -> list[Failure]:
         steps = job.get("steps") or []
         failed = [s for s in steps if s.get("conclusion") == "failure"]
         stopped = not failed and job.get("conclusion") == "cancelled"
+        cancelled = [s for s in steps if s.get("conclusion") == "cancelled"]
         if stopped:
-            failed = [s for s in steps if s.get("conclusion") == "cancelled"]
+            failed = cancelled
+        elif name == QA_JOB:  # its machine was lost: the job is "failure", the walks' step only "cancelled"
+            failed += [s for s in cancelled if _runs_every_walk(s["name"])]
         if not failed:
             why = "no step ran" if not steps else f"job {job.get('conclusion')}"
             out.append(Failure(name, f"({why})", stopped=stopped))
@@ -379,8 +447,35 @@ def failures_of(jobs: Sequence[dict], log_text: str) -> list[Failure]:
         for step in failed:
             command = log.commands.get(step["name"]) or (log.failing_command if len(failed) == 1 else "")
             tests = list(log.tests) if name == BACKEND_JOB else []
-            out.append(Failure(name, step["name"], command, tests, stopped))
+            table = log.table if name == QA_JOB and _runs_every_walk(step["name"], command) else None
+            out.append(Failure(name, step["name"], command, tests, step["conclusion"] == "cancelled", table))
     return out
+
+
+def red_money_walks(failure: Failure, head: str, check, listed: MoneyList) -> tuple[list[dict[str, object]], list[str]]:
+    """The red money walks in the table of a step that ran every walk, and what that table leaves unknown."""
+    table, where = failure.table, f"qa / {failure.step}"
+    unknown = []
+    if failure.stopped:
+        unknown.append(f"{where} was stopped before the walks finished")
+    elif not (table.rows and table.whole):
+        unknown.append(f"{where}: its table of walks is missing or cut off")
+    elif unfinished := [title for outcome, title in table.rows if outcome in ("stopped", "not run")]:
+        unknown.append(f"{where}: {len(unfinished)} walks did not finish, the first is {unfinished[0]!r}")
+    red = [title for outcome, title in table.rows if outcome.startswith("exit ")]
+    if not red:
+        return [], unknown
+    try:
+        commands = check.walk_commands(head)
+    except MoneyListError as err:
+        return [], [*unknown, f"{where}: {len(red)} red walks, and {err}"]
+    walks = []
+    for title in red:
+        if title not in commands:
+            unknown.append(f"{where}: the red walk {title!r} is not in {SHARD_PLAN_PATH}")
+        elif walk := check.walk(listed, title, commands[title]):
+            walks.append({"walk": walk, "title": title, "too_busy": table.too_busy.get(title, 0)})
+    return walks, unknown
 
 
 def money_of(
@@ -401,7 +496,7 @@ def money_of(
             listed = check.read_list(head, list_path)
     except MoneyListError as err:
         return Money("unknown", str(err))
-    yes, unknown, plain = [], [], []
+    yes, unknown, plain, walks = [], [], [], []
     for failure in failures:
         if failure.job == BACKEND_JOB:
             if failure.tests:
@@ -415,6 +510,10 @@ def money_of(
                 plain += answer.plain
             elif failure.stopped or "pytest" in failure.command or not failure.command:
                 unknown.append(f"backend / {failure.step}: no FAILED or ERROR test line in the log")
+        elif failure.table is not None:
+            red, unclear = red_money_walks(failure, head, check, listed)
+            walks += red
+            unknown += unclear
         elif failure.job == QA_JOB:
             walk = check.walk(listed, failure.step, failure.command)
             if failure.stopped:
@@ -424,9 +523,12 @@ def money_of(
             elif not failure.command:
                 unknown.append(f"qa / {failure.step}: no walk ran")
     if yes:
-        return Money("yes", "; ".join(yes[:3]), yes)
+        return Money("yes", "; ".join(yes[:3]), yes, walks)
     if unknown:
-        return Money("unknown", "; ".join(unknown[:3]), unknown)
+        return Money("unknown", "; ".join(unknown[:3]), unknown, walks)
+    if walks:
+        named = ", ".join(f"{w['walk']} ({w['title']})" for w in walks)
+        return Money("no", f"no money test of the server failed; red money walks: {named}", [], walks)
     return Money("no", f"{len(plain)} failing tests, none on the money list" if plain else "no money test failed")
 
 
@@ -457,7 +559,8 @@ def critical_of(
     log_text: str | None = None,
     money_list_text: str | None = None,
 ) -> dict[str, object]:
-    """Evaluate a red CI run and return {"critical": "yes"|"no"|"unknown", "tests": [...], "why": "..."}."""
+    """Evaluate a red CI run and return {"critical": "yes"|"no"|"unknown", "tests": [...], "why": "...", "walks": [...]}.
+    `walks` are the red money walks read from the walks' table: {"walk", "title", "too_busy"}. `critical` leaves them out."""
     try:
         repo_path = Path(repo).expanduser()
         active_check = check or MoneyCheck(repo_path)
@@ -467,18 +570,18 @@ def critical_of(
             rel_list = _rel_list_path(repo_path, list_path)
         run_jobs_list = list(jobs) if jobs is not None else gh_jobs(run_id, github_repo, runner)
         if not run_jobs_list:
-            return {"critical": "unknown", "tests": [], "why": f"run {run_id}: no jobs in run"}
+            return {"critical": "unknown", "tests": [], "why": f"run {run_id}: no jobs in run", "walks": []}
         raw_log = log_text if log_text is not None else gh_failed_log(run_id, github_repo, runner)
         failures = failures_of(run_jobs_list, raw_log)
         if not failures:
-            return {"critical": "unknown", "tests": [], "why": f"run {run_id}: no failed or stopped job"}
+            return {"critical": "unknown", "tests": [], "why": f"run {run_id}: no failed or stopped job", "walks": []}
         money = money_of(failures, head, active_check, money_list_text, list_path=rel_list)
         if money.state == "no" and not any(job_started(j) for j in run_jobs_list):
             why = f"{failures[0].job} / {failures[0].step}: no step ran"
-            return {"critical": "unknown", "tests": [why], "why": why}
-        return {"critical": money.state, "tests": list(money.ids), "why": money.why}
+            return {"critical": "unknown", "tests": [why], "why": why, "walks": []}
+        return {"critical": money.state, "tests": list(money.ids), "why": money.why, "walks": list(money.walks)}
     except Exception as err:  # noqa: BLE001 -- CLI contract: any unhandled error returns unknown and exits 0
-        return {"critical": "unknown", "tests": [], "why": str(err)}
+        return {"critical": "unknown", "tests": [], "why": str(err), "walks": []}
 
 
 def _critical_main(

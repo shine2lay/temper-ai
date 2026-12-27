@@ -272,6 +272,7 @@ def test_critical_returns_yes_for_backend_and_qa_money_failures(standin_check):
         "critical": "yes",
         "tests": ["qa walk trade_hub_journey (The Trade Hub journey)"],
         "why": "qa walk trade_hub_journey (The Trade Hub journey)",
+        "walks": [],
     }
 
 
@@ -282,6 +283,7 @@ def test_critical_returns_no_for_non_money_backend_qa_and_frontend_failures(stan
         "critical": "no",
         "tests": [],
         "why": "1 failing tests, none on the money list",
+        "walks": [],
     }
 
     jobs_q, log_q = _qa_run("The Ideas tab's happy path", "uv run python qa/ideas_journey.py")
@@ -290,6 +292,7 @@ def test_critical_returns_no_for_non_money_backend_qa_and_frontend_failures(stan
         "critical": "no",
         "tests": [],
         "why": "no money test failed",
+        "walks": [],
     }
 
     jobs_f, log_f = _frontend_run()
@@ -298,6 +301,7 @@ def test_critical_returns_no_for_non_money_backend_qa_and_frontend_failures(stan
         "critical": "no",
         "tests": [],
         "why": "no money test failed",
+        "walks": [],
     }
 
 
@@ -378,6 +382,135 @@ def test_critical_returns_unknown_when_job_not_started_or_log_unreadable(standin
     assert "HTTP 502" in str(res_gh_err["why"])
 
 
+# ---------------------------------------------------------------- one step runs every walk and ends in a table
+
+SHARDS_STEP = "The walks, as two shards"
+PLAN = """from __future__ import annotations
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Step:
+    name: str
+    argv: tuple[str, ...]
+    solo: bool = False
+
+def walk(name: str, script: str, *, solo: bool = False) -> Step:
+    return Step(name, ("uv", "run", "python", script), solo)
+
+SHARDS: dict[str, tuple[Step, ...]] = {
+    "shard-a": (
+        *(walk(f"Mounted: {n}", f"frontend/tests/{n}") for n in ("a_mounted.py", "b_mounted.py")),
+        Step("Pages agree", ("uv", "run", "rollcall", "qa", "agree")),
+        walk("Sign in and out", "qa/auth_journey.py", solo=True),
+    ),
+    "shard-b": (
+        walk("The Positions tab's happy path", "qa/positions_journey.py"),
+        walk("Today's happy path", "qa/today_journey.py"),
+    ),
+}
+"""
+ROWS = {
+    "Mounted: a_mounted.py": "pass",
+    "Mounted: b_mounted.py": "pass",
+    "Pages agree": "pass",
+    "Sign in and out": "pass",
+    "The Positions tab's happy path": "pass",
+    "Today's happy path": "pass",
+}
+
+
+def _shards_run(outcomes: dict[str, str], *, step: str = "failure", job: str = "failure", cut: int = 0,
+                command: str = "uv run python scripts/run_qa_shards.py --root /tmp/x", body: tuple[str, ...] = (),
+                extra_rows: tuple[str, ...] = ()) -> tuple[list[dict], str]:
+    """Job qa as run_qa_shards.py prints it (made up); `cut` drops that many lines of the log's end."""
+    rows = []
+    for title, outcome in {**ROWS, **outcomes}.items():
+        solo = "  (waited 71s to run solo)" if title == "Sign in and out" else ""
+        rows.append(f"  {outcome:<8} {'':>8}  {title}" if outcome == "not run" else f"  {outcome:<8} {42.5:7.1f}s  {title}{solo}")
+    content = [f"##[group]Run {command}", *body, "", "== job qa: shard summary ==",
+               "shard-a  FAIL  67m13s  port 40001  /tmp/x/qa-shard-a", *rows[:4],
+               "shard-b  FAIL  61m06s  port 40002  /tmp/x/qa-shard-b", *rows[4:], *extra_rows,
+               "total 67m21s (4041s); FAILED", "##[error]Process completed with exit code 1."]
+    prefix = f"qa\t{SHARDS_STEP}\t2026-11-05T18:26:11.9260733Z "
+    log = "".join(f"{prefix}{line}\n" for line in content[:len(content) - cut])
+    steps = [{"name": "Set up job", "conclusion": "success"}, {"name": SHARDS_STEP, "conclusion": step}]
+    return [{"name": "qa", "status": "completed", "conclusion": job, "steps": steps}], log
+
+
+@pytest.fixture
+def shards_check(standin_check):
+    StandInSelect.files_at[M.SHARD_PLAN_PATH] = PLAN
+    return standin_check
+
+
+def _critical(check, run: tuple[list[dict], str]) -> dict:
+    return M.critical_of("/nowhere", 1, "head", check=check, jobs=run[0], log_text=run[1])
+
+
+def test_a_red_money_walk_in_the_table_is_named_in_its_own_field(shards_check):
+    busy = ("[shard-a] step 4/4 START Sign in and out (solo, waited 71s)",
+            "[shard-b] step 1/2 START The Positions tab's happy path",
+            "[shard-b]   MACHINE TOO BUSY, NOT JUDGED a page opens within 2500 ms: 2773 ms",
+            "[shard-a]   MACHINE TOO BUSY, NOT JUDGED /login opens within 2500 ms: 2773 ms")
+    res = _critical(shards_check, _shards_run({"The Positions tab's happy path": "exit 1", "Sign in and out": "exit 1"}, body=busy))
+    assert res == {
+        "critical": "no",
+        "tests": [],
+        "why": "no money test of the server failed; red money walks: positions_journey (The Positions tab's happy path)",
+        "walks": [{"walk": "positions_journey", "title": "The Positions tab's happy path", "too_busy": 1}],
+    }
+
+
+@pytest.mark.parametrize("title", ["Mounted: b_mounted.py", "Pages agree", "Sign in and out"])
+def test_a_red_walk_off_the_list_is_no_money_walk(shards_check, title):
+    res = _critical(shards_check, _shards_run({title: "exit -15"}))
+    assert (res["critical"], res["walks"], res["why"]) == ("no", [], "no money test failed")
+
+
+def test_a_red_server_money_test_stays_yes_beside_a_red_walk_even_when_the_plan_is_unusable(shards_check):
+    jobs_b, log_b = _backend_run(["backend/tests/test_entry.py::test_a"])
+    jobs_q, log_q = _shards_run({"Today's happy path": "exit 1"})
+    both = (jobs_b + jobs_q, log_b + log_q)
+    res = _critical(shards_check, both)
+    assert (res["critical"], res["tests"]) == ("yes", ["backend/tests/test_entry.py::test_a (imports rollcall.engine.entry.preview)"])
+    assert [w["walk"] for w in res["walks"]] == ["today_journey"]
+    StandInSelect.files_at[M.SHARD_PLAN_PATH] = "SHARDS = 1 / 0"
+    assert (_critical(shards_check, both)["critical"], _critical(shards_check, both)["walks"]) == ("yes", [])
+
+
+RED = {"The Positions tab's happy path": "exit 1"}
+
+
+@pytest.mark.parametrize(("run", "why", "named"), [
+    (_shards_run(RED, cut=99), "missing or cut off|no walk ran", []),  # no log at all
+    (_shards_run({}, cut=11), "missing or cut off", []),  # the log ends before the table
+    (_shards_run(RED, cut=2), "missing or cut off", ["positions_journey"]),  # within it: what was read is still named
+    (_shards_run({}, extra_rows=("  exploded    42.5s  Today's happy path",)), "missing or cut off", []),
+    (_shards_run({**RED, "Today's happy path": "not run"}), "1 walks did not finish", ["positions_journey"]),
+    (_shards_run({"Today's happy path": "stopped"}), "1 walks did not finish", []),
+    (_shards_run({"Today's happy path": "stopped"}, step="cancelled", job="cancelled"), "stopped before the walks finished", []),
+    (_shards_run({}, cut=99, step="cancelled"), "stopped before the walks finished", []),  # its machine was lost
+    (_shards_run({}, extra_rows=("  exit 1      42.5s  A walk nobody planned",)), "not in scripts/qa_shard_plan.py", []),
+])
+def test_walks_cut_off_or_unreadable_are_unknown_never_no(shards_check, run, why, named):
+    res = _critical(shards_check, run)
+    assert res["critical"] == "unknown"
+    assert re.search(why, str(res["why"]))
+    assert "no money test failed" not in str(res["why"])
+    assert [w["walk"] for w in res["walks"]] == named
+
+
+@pytest.mark.parametrize("plan", [None, "SHARDS = 1 / 0", "SHARDS = {'a': (1,)}", "def ("])
+def test_a_red_walk_without_a_usable_plan_is_unknown(shards_check, plan):
+    if plan is None:
+        del StandInSelect.files_at[M.SHARD_PLAN_PATH]
+    else:
+        StandInSelect.files_at[M.SHARD_PLAN_PATH] = plan
+    res = _critical(shards_check, _shards_run(RED))
+    assert (res["critical"], res["walks"]) == ("unknown", [])
+    assert "1 red walks, and" in str(res["why"]) and M.SHARD_PLAN_PATH in str(res["why"])
+
+
 # ---------------------------------------------------------------- replay against recorded fixture & 10-run suite
 
 
@@ -421,6 +554,7 @@ def test_replay_against_recorded_fixture_and_ten_runs_gives_the_recorded_states(
             "critical": money_direct.state,
             "tests": money_direct.ids,
             "why": money_direct.why,
+            "walks": [],
         }
 
 
@@ -553,7 +687,7 @@ def test_critical_cli_help_and_one_line_json_outputs(tmp_path):
         lines = proc.stdout.strip().splitlines()
         assert len(lines) == 1
         payload = json.loads(lines[0])
-        assert set(payload) == {"critical", "tests", "why"}
+        assert set(payload) == {"critical", "tests", "why", "walks"}
         assert payload["critical"] == expected
         assert isinstance(payload["tests"], list)
         assert isinstance(payload["why"], str) and payload["why"]

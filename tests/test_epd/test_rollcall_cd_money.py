@@ -249,6 +249,22 @@ def test_updated_confirm_and_ladder_globs_and_trade_hub_journey_are_money(standi
     assert standin_check.walk(listed, "Ideas tab", "uv run python qa/ideas_journey.py") is None
 
 
+@pytest.mark.parametrize("path", [
+    "qa/enroll.py", "frontend/tests/browser/enroll.py", "other/qa/roll.py", "other/frontend/tests/browser/roll.py",
+    "/qa/roll.py", "frontend/tests/browser/roll.py.bak", "frontend/tests/roll.py", "frontend/tests/browser/deeper/roll.py",
+])
+def test_a_walk_command_matches_a_whole_repo_relative_path(path):
+    assert M.MoneyCheck.walk(M.MoneyList((), ("roll",)), "A browser check", f"python {path}") is None
+
+
+@pytest.mark.parametrize("path", ["qa/trade_hub_journey.py", "frontend/tests/browser/trade_hub_journey.py"])
+def test_individual_walk_is_not_confused_with_the_shard_runner(standin_check, path):
+    step = "Browser walks smoke"
+    run = _qa_run(step, f'uv run python "./{path}"; exit 1')
+    res = _critical(standin_check, run)
+    assert (res["critical"], res["tests"], res["walks"]) == ("yes", [f"qa walk trade_hub_journey ({step})"], [])
+
+
 # ---------------------------------------------------------------- critical_of: yes, no, unknown
 
 
@@ -447,7 +463,17 @@ def _critical(check, run: tuple[list[dict], str]) -> dict:
     return M.critical_of("/nowhere", 1, "head", check=check, jobs=run[0], log_text=run[1])
 
 
-def test_a_red_money_walk_in_the_table_is_named_in_its_own_field(shards_check):
+def _move_walk_files(folder: str) -> None:
+    for path in list(StandInSelect.files_at):
+        if path.startswith("qa/"):
+            StandInSelect.files_at[folder + path[2:]] = StandInSelect.files_at.pop(path)
+
+
+@pytest.mark.parametrize("folder", ["qa", "frontend/tests/browser"])
+def test_a_red_money_walk_in_the_table_is_named_in_its_own_field(shards_check, folder):
+    _move_walk_files(folder)
+    StandInSelect.files_at[M.SHARD_PLAN_PATH] = PLAN.replace('"qa/', f'"{folder}/')
+    assert shards_check.unmatched("head", shards_check.read_list("head")) == []
     busy = ("[shard-a] step 4/4 START Sign in and out (solo, waited 71s)",
             "[shard-b] step 1/2 START The Positions tab's happy path",
             "[shard-b]   MACHINE TOO BUSY, NOT JUDGED a page opens within 2500 ms: 2773 ms",
@@ -479,6 +505,36 @@ def test_a_red_server_money_test_stays_yes_beside_a_red_walk_even_when_the_plan_
 
 
 RED = {"The Positions tab's happy path": "exit 1"}
+
+
+def test_missing_listed_walk_is_reported_even_if_a_step_has_its_name(shards_check):
+    StandInSelect.files_at[".github/workflows/ci.yml"] += "      - name: ticket_journey smoke\n"
+    StandInSelect.files_at["other/qa/ticket_journey.py"] = StandInSelect.files_at.pop("qa/ticket_journey.py")
+    warning = "[qa] 'ticket_journey' names no qa/ticket_journey.py or frontend/tests/browser/ticket_journey.py at head"
+    assert shards_check.unmatched("head", shards_check.read_list("head")) == [warning]
+
+    res = _critical(shards_check, _shards_run(RED))
+    assert (res["critical"], res["tests"], [w["walk"] for w in res["walks"]]) == ("no", [], ["positions_journey"])
+    assert res["why"].endswith(warning)
+
+
+def test_no_supported_walk_folder_cannot_give_a_negative_answer(shards_check):
+    _move_walk_files("other/browser")
+    StandInSelect.files_at.update({
+        "frontend/tests/positions_journey.py": "",
+        "frontend/tests/browser/deeper/positions_journey.py": "",
+        "frontend/tests/browser/fixture.tsx": "",
+    })
+    report = "no walk folder with Python walks (qa or frontend/tests/browser) at head"
+    assert report in shards_check.unmatched("head", shards_check.read_list("head"))
+    res = _critical(shards_check, _shards_run({"Sign in and out": "exit 1"}))
+    assert res["critical"] == "unknown"
+    assert report in res["why"]
+    assert "no money test failed" not in res["why"]
+
+    backend = _critical(shards_check, _backend_run(["backend/tests/test_entry.py::test_a"]))
+    assert backend["critical"] == "yes"
+    assert report in backend["why"]
 
 
 @pytest.mark.parametrize(("run", "why", "named"), [
@@ -709,3 +765,4 @@ def test_critical_cli_help_and_one_line_json_outputs(tmp_path):
     assert hand_proc.returncode == 0
     assert "money    backend/tests/test_entry.py::test_a" in hand_proc.stdout
     assert "plain    backend/tests/test_dev_seed_clone.py::test_b" in hand_proc.stdout
+    assert "unmatched: [qa] 'entry_journey' names no qa/entry_journey.py or frontend/tests/browser/entry_journey.py" in hand_proc.stdout

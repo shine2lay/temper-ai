@@ -9,8 +9,8 @@ never changes it.
 The list (RollCall owns it) has two parts:
   [backend] modules  repo paths of app modules; `*` and `?` stay inside one folder, `**` crosses folders (the
                      selector's glob_to_regex); a pattern that names a folder covers every module inside it
-  [qa] walks         a failing step of ci.yml's qa job is money when its command runs qa/<walk>.py or its step
-                     name contains the entry, whatever the case
+  [qa] walks         match a command running qa/<walk>.py or frontend/tests/browser/<walk>.py (keep both for
+                     undo), or a step name containing the entry, whatever the case
 
 One step can run every walk (scripts/run_qa_shards.py). Its log ends in a table, one line per walk with its title;
 scripts/qa_shard_plan.py at the same commit says which file a title runs. A red money walk read there is named in the
@@ -38,6 +38,7 @@ import argparse
 import importlib.util
 import json
 import re
+import shlex
 import subprocess
 import sys
 import tomllib
@@ -47,7 +48,7 @@ from pathlib import Path
 from types import ModuleType
 
 LIST_PATH = "scripts/money-tests.toml"
-CI_WORKFLOW_PATH = ".github/workflows/ci.yml"
+WALK_DIRS = ("qa", "frontend/tests/browser")
 SHARD_SCRIPT = "scripts/run_qa_shards.py"  # one step, every walk
 SHARD_PLAN_PATH = "scripts/qa_shard_plan.py"  # which walk's title runs which file
 TESTS_PACKAGE = "tests"
@@ -166,6 +167,24 @@ def _parents(path: str) -> Iterable[str]:
         yield "/".join(parts[:i])
 
 
+def _has_walk_path(paths: Iterable[str], walk: str | None = None) -> bool:
+    """Does a command's words (or the commit's paths) contain a whole supported walk path?"""
+    for path in paths:
+        folder, _, filename = path.removeprefix("./").rpartition("/")
+        if folder in WALK_DIRS and (filename == f"{walk}.py" if walk is not None else filename.endswith(".py")):
+            return True
+    return False
+
+
+def _runs_walk(command: str, walk: str | None = None) -> bool:
+    words = shlex.shlex(command, posix=True, punctuation_chars=True)
+    words.whitespace_split = True
+    try:
+        return _has_walk_path(words, walk)
+    except ValueError:  # A command excerpt with an unmatched quote or escape is not path evidence.
+        return False
+
+
 class MoneyCheck:
     """Answers about one rollcall repository. Every graph is built once per commit."""
 
@@ -257,7 +276,7 @@ class MoneyCheck:
     def walk(money: MoneyList, step_name: str, command: str) -> str | None:
         """The money walk a failing qa step runs, or None."""
         for walk in money.walks:
-            if f"qa/{walk}.py" in command or walk.lower() in step_name.lower():
+            if _runs_walk(command, walk) or walk.lower() in step_name.lower():
                 return walk
         return None
 
@@ -276,22 +295,31 @@ class MoneyCheck:
         finally:
             sys.modules.pop(module.__name__, None)
 
+    def walk_issues(self, head: str, money: MoneyList) -> tuple[str, list[str]]:
+        """No supported folder makes a negative answer unreliable; individual missing walks are warnings."""
+        files = set().union(*(self._files(head, f"{folder}/") for folder in WALK_DIRS))
+        missing_folder = ""
+        if not _has_walk_path(files):
+            missing_folder = f"no walk folder with Python walks ({' or '.join(WALK_DIRS)}) at {head[:12]}"
+        missing_walks = []
+        for walk in money.walks:
+            if not _has_walk_path(files, walk):
+                paths = " or ".join(f"{folder}/{walk}.py" for folder in WALK_DIRS)
+                missing_walks.append(f"[qa] {walk!r} names no {paths} at {head[:12]}")
+        return missing_folder, missing_walks
+
     def unmatched(self, head: str, money: MoneyList) -> list[str]:
-        """Entries of the list that name nothing at `head`: a module pattern matching no module, a walk with no
-        qa/<walk>.py and no ci.yml step name holding it. The list still works; the entry is dead weight."""
+        """List patterns without matching modules and walk files or folders missing at `head`."""
         out = []
         graph = self._graph(head)
         for pattern in money.modules:
             regex = self.selector.select.glob_to_regex(pattern)
             if not any(regex.fullmatch(p) or any(regex.fullmatch(d) for d in _parents(p)) for p in graph.modules.values()):
                 out.append(f"[backend] {pattern!r} names no module at {head[:12]}")
-        files = self._files(head)
-        ci = self._read(head, [CI_WORKFLOW_PATH])[CI_WORKFLOW_PATH] if CI_WORKFLOW_PATH in files else ""
-        step_names = [m.group(1).lower() for m in re.finditer(r"^\s*- name:\s*(.+)$", ci, re.MULTILINE)]
-        for walk in money.walks:
-            if f"qa/{walk}.py" not in files and not any(walk.lower() in s for s in step_names):
-                out.append(f"[qa] {walk!r} names no qa/{walk}.py and no ci.yml step at {head[:12]}")
-        return out
+        missing_folder, missing_walks = self.walk_issues(head, money)
+        if missing_folder:
+            out.append(missing_folder)
+        return out + missing_walks
 
 
 # ---------------------------------------------------------------- ci run log parsing and money classification
@@ -387,6 +415,7 @@ class Money:
     why: str
     ids: list[str] = field(default_factory=list)
     walks: list[dict[str, object]] = field(default_factory=list)  # red money walks from the table: walk, title, too_busy
+    warnings: list[str] = field(default_factory=list)  # appended to the reason, not used to decide undo
 
 
 def parse_failed_log(text: str) -> dict[str, JobLog]:
@@ -420,7 +449,7 @@ def job_started(job: dict) -> bool:
 
 
 def _runs_every_walk(step_name: str, command: str = "") -> bool:
-    return SHARD_SCRIPT in command or ("walks" in step_name.lower() and "qa/" not in command)
+    return SHARD_SCRIPT in command or ("walks" in step_name.lower() and not _runs_walk(command))
 
 
 def failures_of(jobs: Sequence[dict], log_text: str) -> list[Failure]:
@@ -494,9 +523,10 @@ def money_of(
             listed = check.read_list(head)
         else:
             listed = check.read_list(head, list_path)
+        missing_folder, warnings = check.walk_issues(head, listed)
     except MoneyListError as err:
         return Money("unknown", str(err))
-    yes, unknown, plain, walks = [], [], [], []
+    yes, unknown, plain, walks = [], [missing_folder] if missing_folder else [], [], []
     for failure in failures:
         if failure.job == BACKEND_JOB:
             if failure.tests:
@@ -523,13 +553,16 @@ def money_of(
             elif not failure.command:
                 unknown.append(f"qa / {failure.step}: no walk ran")
     if yes:
-        return Money("yes", "; ".join(yes[:3]), yes, walks)
+        if missing_folder:
+            warnings.insert(0, missing_folder)
+        return Money("yes", "; ".join(yes[:3]), yes, walks, warnings)
     if unknown:
-        return Money("unknown", "; ".join(unknown[:3]), unknown, walks)
+        return Money("unknown", "; ".join(unknown[:3]), unknown, walks, warnings)
     if walks:
         named = ", ".join(f"{w['walk']} ({w['title']})" for w in walks)
-        return Money("no", f"no money test of the server failed; red money walks: {named}", [], walks)
-    return Money("no", f"{len(plain)} failing tests, none on the money list" if plain else "no money test failed")
+        return Money("no", f"no money test of the server failed; red money walks: {named}", [], walks, warnings)
+    why = f"{len(plain)} failing tests, none on the money list" if plain else "no money test failed"
+    return Money("no", why, warnings=warnings)
 
 
 def _resolve_list_input(repo: Path, head: str, list_path: str, check) -> tuple[str | None, str]:
@@ -578,8 +611,9 @@ def critical_of(
         money = money_of(failures, head, active_check, money_list_text, list_path=rel_list)
         if money.state == "no" and not any(job_started(j) for j in run_jobs_list):
             why = f"{failures[0].job} / {failures[0].step}: no step ran"
-            return {"critical": "unknown", "tests": [why], "why": why, "walks": []}
-        return {"critical": money.state, "tests": list(money.ids), "why": money.why, "walks": list(money.walks)}
+            money = Money("unknown", why, [why], warnings=money.warnings)
+        why = "; ".join([money.why, *money.warnings])
+        return {"critical": money.state, "tests": list(money.ids), "why": why, "walks": list(money.walks)}
     except Exception as err:  # noqa: BLE001 -- CLI contract: any unhandled error returns unknown and exits 0
         return {"critical": "unknown", "tests": [], "why": str(err), "walks": []}
 

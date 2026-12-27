@@ -481,6 +481,44 @@ def failures_of(jobs: Sequence[dict], log_text: str) -> list[Failure]:
     return out
 
 
+def _walks_not_run(jobs: Sequence[dict], log_text: str) -> str | None:
+    """Explain a skipped or demonstrably unstarted aggregate step, not a step that ran and was interrupted."""
+    qa_jobs = [job for job in jobs if job.get("name") == QA_JOB]
+    if len(qa_jobs) != 1:
+        return None
+    job = qa_jobs[0]
+    steps = job.get("steps")
+    if not isinstance(steps, (list, tuple)) or not all(isinstance(step, dict) for step in steps):
+        return None
+    cutoff = ("cancelled", "timed_out")
+    job_conclusion = job.get("conclusion")
+    reason, blocker, earlier_cutoff = None, None, False
+    for step in steps:
+        name, conclusion = step.get("name"), step.get("conclusion")
+        if isinstance(name, str) and _runs_every_walk(name):
+            if conclusion == "skipped":
+                reason = blocker or "the QA walks step was skipped without a recorded blocker"
+                continue
+            job_cut_off = job_conclusion in cutoff or (job_conclusion == "failure" and earlier_cutoff)
+            if not (job_cut_off and conclusion in (None, "")
+                    and step.get("status") in ("queued", "pending", "waiting")
+                    and step.get("startedAt") in (None, "", "0001-01-01T00:00:00Z")):
+                return None  # It started, or there is not enough evidence that it didn't.
+            reason = blocker or "the QA job was cut off before the walks step started"
+        elif conclusion in cutoff:
+            earlier_cutoff = True
+            if isinstance(name, str) and name.strip():
+                blocker = f"{name} was cut off"
+        elif conclusion == "failure" and isinstance(name, str) and name.strip():
+            blocker = f"{name} failed"
+    if reason:
+        # Failed-step logs may show an individual walk started despite the aggregate being skipped.
+        qa_log = parse_failed_log(log_text).get(QA_JOB)
+        if qa_log and (qa_log.table.rows or any(SHARD_SCRIPT in cmd or _runs_walk(cmd) for cmd in qa_log.commands.values())):
+            return None
+    return reason
+
+
 def red_money_walks(failure: Failure, head: str, check, listed: MoneyList) -> tuple[list[dict[str, object]], list[str]]:
     """The red money walks in the table of a step that ran every walk, and what that table leaves unknown."""
     table, where = failure.table, f"qa / {failure.step}"
@@ -593,7 +631,8 @@ def critical_of(
     money_list_text: str | None = None,
 ) -> dict[str, object]:
     """Evaluate a red CI run and return {"critical": "yes"|"no"|"unknown", "tests": [...], "why": "...", "walks": [...]}.
-    `walks` are the red money walks read from the walks' table: {"walk", "title", "too_busy"}. `critical` leaves them out."""
+    `walks` are the red money walks read from the walks' table: {"walk", "title", "too_busy"}. `critical` leaves them out.
+    A proven skipped/unstarted aggregate step adds `walks_not_run` (the reason only); `warnings` is present when nonempty."""
     try:
         repo_path = Path(repo).expanduser()
         active_check = check or MoneyCheck(repo_path)
@@ -612,8 +651,17 @@ def critical_of(
         if money.state == "no" and not any(job_started(j) for j in run_jobs_list):
             why = f"{failures[0].job} / {failures[0].step}: no step ran"
             money = Money("unknown", why, [why], warnings=money.warnings)
-        why = "; ".join([money.why, *money.warnings])
-        return {"critical": money.state, "tests": list(money.ids), "why": why, "walks": list(money.walks)}
+        result: dict[str, object] = {"critical": money.state, "tests": list(money.ids), "walks": list(money.walks)}
+        reasons = [money.why]
+        if reason := _walks_not_run(run_jobs_list, raw_log):
+            result["walks_not_run"] = reason
+            reasons = [f"The order walks didn't run, because {reason}"]
+            if money.why != "no money test failed":
+                reasons.append(money.why)
+        if money.warnings:
+            result["warnings"] = list(money.warnings)
+        result["why"] = "; ".join([*reasons, *money.warnings])
+        return result
     except Exception as err:  # noqa: BLE001 -- CLI contract: any unhandled error returns unknown and exits 0
         return {"critical": "unknown", "tests": [], "why": str(err), "walks": []}
 

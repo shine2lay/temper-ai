@@ -463,6 +463,89 @@ def _critical(check, run: tuple[list[dict], str]) -> dict:
     return M.critical_of("/nowhere", 1, "head", check=check, jobs=run[0], log_text=run[1])
 
 
+def test_skipped_aggregate_walks_explain_setup_failure_without_changing_the_verdict(standin_check):
+    qa = {"name": "qa", "status": "completed", "conclusion": "failure", "steps": [
+        {"name": "Mount sample workspace", "conclusion": "failure"},
+        {"name": "Run all sample walks", "conclusion": "skipped"},
+    ]}
+    log = "qa\tMount sample workspace\t##[group]Run python mount_sample.py\n"
+    assert _critical(standin_check, ([qa], log)) == {
+        "critical": "no",
+        "tests": [],
+        "why": "The order walks didn't run, because Mount sample workspace failed",
+        "walks": [],
+        "walks_not_run": "Mount sample workspace failed",
+    }
+
+
+def test_cutoff_before_aggregate_walks_keeps_the_existing_unknown_evidence(standin_check):
+    qa = {"name": "qa", "status": "completed", "conclusion": "cancelled", "steps": [
+        {"name": "Warm up spare gateway", "conclusion": "cancelled"},
+        {"name": "Run all sample walks", "status": "queued", "conclusion": None, "startedAt": None},
+    ]}
+    assert _critical(standin_check, ([qa], "")) == {
+        "critical": "unknown",
+        "tests": ["qa / Warm up spare gateway was stopped before the walks finished"],
+        "why": "The order walks didn't run, because Warm up spare gateway was cut off; "
+               "qa / Warm up spare gateway was stopped before the walks finished",
+        "walks": [],
+        "walks_not_run": "Warm up spare gateway was cut off",
+    }
+
+
+def test_skipped_walks_without_an_earlier_blocker_do_not_blame_a_later_failure(standin_check):
+    qa = {"name": "qa", "status": "completed", "conclusion": "failure", "steps": [
+        {"name": "Run all sample walks", "conclusion": "skipped"},
+        {"name": "Collect sample output", "conclusion": "failure"},
+    ]}
+    answer = _critical(standin_check, ([qa], ""))
+    assert answer["walks_not_run"] == "the QA walks step was skipped without a recorded blocker"
+    assert answer["tests"] == ["qa / Collect sample output: no walk ran"]
+
+
+@pytest.mark.parametrize(("conclusion", "critical", "tests"), [
+    ("cancelled", "unknown", ["qa / Run all sample walks was stopped before the walks finished"]),
+    ("failure", "unknown", ["qa / Run all sample walks: its table of walks is missing or cut off"]),
+    ("success", "no", []),
+])
+def test_walk_step_that_started_is_not_reported_as_never_run(standin_check, conclusion, critical, tests):
+    qa = {"name": "qa", "status": "completed", "conclusion": "failure", "steps": [
+        {"name": "Mount sample workspace", "conclusion": "success"},
+        {"name": "Run all sample walks", "conclusion": conclusion},
+        {"name": "Collect sample output", "conclusion": "failure"},
+    ]}
+    log = "qa\tCollect sample output\t##[group]Run python collect_sample.py\n"
+    answer = _critical(standin_check, ([qa], log))
+    assert "walks_not_run" not in answer
+    assert "The order walks didn't run" not in answer["why"]
+    assert (answer["critical"], answer["tests"]) == (critical, tests)
+
+
+def test_individual_walk_in_the_log_prevents_an_all_walks_skipped_claim(standin_check):
+    qa = {"name": "qa", "conclusion": "failure", "steps": [
+        {"name": "Browse sample page", "conclusion": "failure"},
+        {"name": "Run all sample walks", "conclusion": "skipped"},
+    ]}
+    log = "qa\tBrowse sample page\t##[group]Run python qa/sample_browse.py\n"
+    answer = _critical(standin_check, ([qa], log))
+    assert answer == {"critical": "no", "tests": [], "why": "no money test failed", "walks": []}
+
+
+def test_cutoff_without_aggregate_step_metadata_does_not_prove_the_walks_never_started(standin_check):
+    qa = {"name": "qa", "conclusion": "cancelled", "steps": []}
+    answer = _critical(standin_check, ([qa], ""))
+    assert "walks_not_run" not in answer
+    assert (answer["critical"], answer["tests"]) == ("unknown", ["qa / (no step ran) was stopped before the walks finished"])
+
+
+def test_money_warnings_are_structured_and_still_in_the_legacy_reason(standin_check):
+    jobs = [{"name": "sample", "conclusion": "failure", "steps": [{"name": "Compile sample", "conclusion": "failure"}]}]
+    money_list = 'version = 1\n[backend]\nmodules = []\n[qa]\nwalks = ["absent_sample_walk"]\n'
+    answer = M.critical_of("/nowhere", 1, "head", check=standin_check, jobs=jobs, log_text="", money_list_text=money_list)
+    warning = "[qa] 'absent_sample_walk' names no qa/absent_sample_walk.py or frontend/tests/browser/absent_sample_walk.py at head"
+    assert answer == {"critical": "no", "tests": [], "why": f"no money test failed; {warning}", "walks": [], "warnings": [warning]}
+
+
 def _move_walk_files(folder: str) -> None:
     for path in list(StandInSelect.files_at):
         if path.startswith("qa/"):
@@ -743,7 +826,8 @@ def test_critical_cli_help_and_one_line_json_outputs(tmp_path):
         lines = proc.stdout.strip().splitlines()
         assert len(lines) == 1
         payload = json.loads(lines[0])
-        assert set(payload) == {"critical", "tests", "why", "walks"}
+        required = {"critical", "tests", "why", "walks"}
+        assert required <= payload.keys() <= required | {"walks_not_run", "warnings"}
         assert payload["critical"] == expected
         assert isinstance(payload["tests"], list)
         assert isinstance(payload["why"], str) and payload["why"]

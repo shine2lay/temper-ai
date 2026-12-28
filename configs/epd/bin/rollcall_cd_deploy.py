@@ -78,6 +78,9 @@ DEPLOY_REFUSED = 76
 DEPLOY_ALREADY_LIVE = 77
 #: epd_loop.DEPLOY_STOPPED: the candidate did not build, is not S, or its gate did not pass; nothing changed.
 DEPLOY_STOPPED = 78
+#: WT caps the whole hook at 90 min. The gate itself can take 28 min of timed work;
+#: keep the lock wait short to leave room for building, backing up, starting and undoing.
+DEPLOY_GATE_LOCK_WAIT_S = 60
 KINDS = ("deploy", "undo")
 #: This CLI's --kind -> epd_loop.deploy_prod's kind (forward: the order guard applies; undo: may go back).
 RELEASE_KIND = {"deploy": "forward", "undo": "undo"}
@@ -216,7 +219,7 @@ def owner_action_gate(sha: str, image_id: str) -> str | None:
     then puts live); None when it passed on exactly that image, else why prod is not touched (a block, a
     cannot-judge, or a run on any other image). epd_loop.prepare_candidate calls it."""
     print(f"rollcall_cd_deploy: owner-action gate on the candidate {image_id} at {sha[:12]}", flush=True)
-    result = rollcall_owner_gate.gate(sha, image_id)
+    result = rollcall_owner_gate.gate(sha, image_id, lock_wait_s=DEPLOY_GATE_LOCK_WAIT_S)
     print(f"rollcall_cd_deploy: {result.summary}", flush=True)
     if result.code != rollcall_owner_gate.PASS:
         return result.summary

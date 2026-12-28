@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """RollCall's owner-action gate for one release candidate (RollCall #59/#61; COO rm-1e7b442e).
+Use this program for every check by hand too.
 
     rollcall_owner_gate.py run --sha S --image IMAGE
         Runs the gate on IMAGE (which must be built at S) and prints its record. Exit 0 pass, 1 block,
@@ -28,12 +29,16 @@ Nothing here places, changes or cancels an order, reads a broker, or touches the
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -48,6 +53,9 @@ MIRRORED = ("judge.py", "allowed.json")
 HARNESS_CEILING_S = 20 * 60
 HARNESS_MEMORY_GIB = 24
 JUDGE_CEILING_S = 5 * 60
+#: One run's harness and judge ceilings + three short Docker calls + one minute of local work.
+#: WT passes a shorter ceiling to leave time for the rest of the release.
+LOCK_WAIT_S = 29 * 60
 #: A latest capture older than this many market days is still run; the record says so (no block).
 STALE_MARKET_DAYS = 3
 KEEP_RUNS = 30
@@ -292,39 +300,83 @@ def append_record(record: dict) -> None:
 
 # ---------------------------------------------------------------------------- the gate --
 
-def gate(sha: str, image: str) -> Gate:
-    """One gate run of `image` (built at `sha`); always appends one record, never raises CannotRun."""
+def take_gate_lock(fd: int, wait_s: float) -> None:
+    """Try once immediately, then poll the kernel lock up to a monotonic deadline."""
+    deadline = time.monotonic() + wait_s
+    waiting = False
+    while True:
+        if waiting and time.monotonic() >= deadline:
+            raise CannotRun(f"timed out waiting for another owner-action check to finish (limit {wait_s:g} seconds)")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:  # expected(lock-held): only the first collision prints a line
+            if not waiting:
+                print("owner-action gate: waiting for another owner-action check to finish", flush=True)
+                waiting = True
+        time.sleep(max(0, min(0.25, deadline - time.monotonic())))
+
+
+def gate(sha: str, image: str, *, lock_wait_s: float | None = None) -> Gate:
+    """One serialized gate run of `image` (built at `sha`), with one appended record."""
     started, t0 = now(), time.monotonic()
     runs = CHECKS / "runs"
-    runs.mkdir(mode=0o700, parents=True, exist_ok=True)
-    run = runs / f"{started.strftime('%Y%m%dT%H%M%SZ')}-{sha[:12]}"
-    record: dict = {"ts": started.strftime("%Y-%m-%dT%H:%M:%SZ"), "run_id": run.name, "sha": sha, "image": image}
-    try:
-        run.mkdir(mode=0o700)
-        check_mirror()
-        record["snapshots"] = pick_snapshots(run)
-        record["harness_files"] = stage_harness(run)
-        record["image_id"] = image_at(image, sha)
-        record["harness_exit"] = run_harness(run, record["image_id"], f"{image} ({record['image_id'][:19]})")
-        code = run_judge(run, record["harness_exit"])
+    run_id = f"{started.strftime('%Y%m%dT%H%M%SZ')}-{sha[:12]}"
+    record: dict = {"ts": started.strftime("%Y-%m-%dT%H:%M:%SZ"), "run_id": run_id, "sha": sha, "image": image,
+                    "wait_ms": 0}
+    run = None
+    with contextlib.ExitStack() as stack:
         try:
-            verdict = json.loads((run / "verdict.json").read_text())
-        except (OSError, ValueError) as e:
-            raise CannotRun(f"judge exit {code} wrote no readable verdict: {e}") from e
-        if code not in (PASS, BLOCK, CANNOT_JUDGE):
-            raise CannotRun(f"judge exit {code}: {verdict.get('reason')}")
-        record["judge_exit"] = code
-        record.update({k: verdict.get(k) for k in ("verdict", "expected", "tried", "refused", "allowed_refusals",
-                                                   "blocked", "not_exercisable", "extra", "reason")})
-        record["blocked_items"] = verdict.get("blocked_items") or []
-    except (CannotRun, OSError, subprocess.SubprocessError) as e:
-        code = CANNOT_JUDGE
-        record.update(judge_exit=None, verdict="cannot_judge", reason=str(e))
-    record["code"] = code
-    record["ms"] = int((time.monotonic() - t0) * 1000)
-    append_record({k: v for k, v in record.items() if v is not None or k == "judge_exit"})
-    prune_runs(runs)
-    return Gate(code, record)
+            CHECKS.mkdir(mode=0o700, parents=True, exist_ok=True)
+            # Never unlink the lock (waiters may already have it open). CLOEXEC keeps it out of docker/judge.
+            fd = os.open(CHECKS / "gate.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            stack.callback(os.close, fd)
+            lock_stat = os.fstat(fd)
+            if not stat.S_ISREG(lock_stat.st_mode) or stat.S_IMODE(lock_stat.st_mode) != 0o600:
+                raise CannotRun("gate.lock must be a regular file with mode 0600")
+            wait_start = time.monotonic()
+            try:
+                take_gate_lock(fd, LOCK_WAIT_S if lock_wait_s is None else lock_wait_s)
+            finally:
+                record["wait_ms"] = int((time.monotonic() - wait_start) * 1000)
+
+            runs.mkdir(mode=0o700, exist_ok=True)
+            path = runs / run_id
+            try:
+                path.mkdir(mode=0o700)
+            except FileExistsError:  # expected(run-id-collision): two requests can start in the same second
+                path = Path(tempfile.mkdtemp(prefix=f"{run_id}-", dir=runs))
+            run = path
+            record["run_id"] = run.name
+            check_mirror()
+            record["snapshots"] = pick_snapshots(run)
+            record["harness_files"] = stage_harness(run)
+            record["image_id"] = image_at(image, sha)
+            record["harness_exit"] = run_harness(run, record["image_id"], f"{image} ({record['image_id'][:19]})")
+            code = run_judge(run, record["harness_exit"])
+            try:
+                verdict = json.loads((run / "verdict.json").read_text())
+            except (OSError, ValueError) as e:
+                raise CannotRun(f"judge exit {code} wrote no readable verdict: {e}") from e
+            if code not in (PASS, BLOCK, CANNOT_JUDGE):
+                raise CannotRun(f"judge exit {code}: {verdict.get('reason')}")
+            record["judge_exit"] = code
+            record.update({k: verdict.get(k) for k in ("verdict", "expected", "tried", "refused", "allowed_refusals",
+                                                       "blocked", "not_exercisable", "extra", "reason")})
+            record["blocked_items"] = verdict.get("blocked_items") or []
+        except (CannotRun, OSError, subprocess.SubprocessError) as e:
+            code = CANNOT_JUDGE
+            if run is None:
+                # No artifacts were staged. Don't point the refusal at another attempt's folder.
+                record["run_id"] = f"{run_id}-not-run-{os.getpid()}"
+            record.update(judge_exit=None, verdict="cannot_judge", reason=str(e))
+        record["code"] = code
+        record["ms"] = int((time.monotonic() - t0) * 1000)
+        # A waiter that times out has no run folder to prune. The append itself uses O_APPEND.
+        append_record({k: v for k, v in record.items() if v is not None or k == "judge_exit"})
+        if run is not None:
+            prune_runs(runs)
+        return Gate(code, record)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -61,7 +61,8 @@ def fake_gate(cd, monkeypatch):
                                                           "why": "refused_not_allowed", "code": "rule_floor_unknown"}]},
                og.CANNOT_JUDGE: {"reason": "harness file changed since it was pinned: entry.py"}}
 
-    def gate(sha, image):
+    def gate(sha, image, *, lock_wait_s):
+        assert lock_wait_s == 60
         cd.gated.append((sha, image))
         return og.Gate(cd.gate_code, records[cd.gate_code])
 
@@ -128,9 +129,12 @@ def test_a_forward_release_hands_deploy_prod_the_owner_action_gate_and_an_undo_n
 
 def test_a_passing_gate_on_the_candidate_id_lets_the_release_go_on(cd, monkeypatch, capsys):
     og = cd.rollcall_owner_gate
-    monkeypatch.setattr(og, "gate", lambda sha, image: cd.gated.append((sha, image))
-                        or og.Gate(og.PASS, {"tried": 25, "refused": 0, "not_exercisable": 24, "ms": 20000,
-                                             "image_id": image}))
+    def gate(sha, image, *, lock_wait_s):
+        assert lock_wait_s == 60
+        cd.gated.append((sha, image))
+        return og.Gate(og.PASS, {"tried": 25, "refused": 0, "not_exercisable": 24, "ms": 20000, "image_id": image})
+
+    monkeypatch.setattr(og, "gate", gate)
     assert cd.owner_action_gate(A, CAND) is None
     assert cd.gated == [(A, CAND)]  # by id: the bytes that go live, not a tag another build can move
     out = capsys.readouterr().out
@@ -139,7 +143,8 @@ def test_a_passing_gate_on_the_candidate_id_lets_the_release_go_on(cd, monkeypat
 
 def test_a_gate_that_passed_on_another_image_does_not_pass(cd, monkeypatch):
     og = cd.rollcall_owner_gate
-    monkeypatch.setattr(og, "gate", lambda sha, image: og.Gate(og.PASS, {"image_id": "sha256:" + "d" * 64}))
+    monkeypatch.setattr(og, "gate", lambda sha, image, *, lock_wait_s:
+                        og.Gate(og.PASS, {"image_id": "sha256:" + "d" * 64}))
     assert "not the candidate" in cd.owner_action_gate(A, CAND)
 
 

@@ -9,8 +9,13 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+import os
+import select
+import socket
 import subprocess
 import sys
+import time
+from contextlib import ExitStack
 from datetime import UTC, date, datetime
 from pathlib import Path
 
@@ -316,3 +321,252 @@ def test_old_run_folders_are_pruned(og, monkeypatch):
         monkeypatch.setattr(og, "now", lambda m=minute: datetime(2026, 1, 7, 18, m, tzinfo=UTC))
         og.gate(SHA, IMAGE)
     assert len(list((og.checks / "runs").iterdir())) == 2 and len(records(og)) == 4
+
+
+# These tests run the CLI in separate processes, with the real subprocess path for both Docker
+# and judge. Run the Docker stand-in as a Python argument so noexec /tmp works too.
+GATE_LAUNCHER = """
+import os
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+import rollcall_owner_gate as og
+
+og.LOCK_WAIT_S = float(sys.argv[2])
+sha, image = sys.argv[3:]
+og.now = lambda: datetime(2026, 1, 7, 18, 0, tzinfo=UTC)
+
+
+def traced(label, fn):
+    def call(*args, **kwargs):
+        with Path(os.environ["GATE_EVENTS"]).open("a") as trace:
+            trace.write(label + "\\n")
+        return fn(*args, **kwargs)
+    return call
+
+
+og.check_mirror = traced("mirror", og.check_mirror)
+og.pick_snapshots = traced("snapshots", og.pick_snapshots)
+og.stage_harness = traced("stage", og.stage_harness)
+real_run = og.subprocess.run
+
+
+def substitute_docker(argv, *args, **kwargs):
+    if argv[0] == "docker":
+        argv = [sys.executable, "-B", str(Path(__file__).with_name("docker_stub.py")), sha, *argv[1:]]
+    return real_run(argv, *args, **kwargs)
+
+
+og.subprocess.run = substitute_docker
+sys.exit(og.main(["run", "--sha", sha, "--image", image]))
+"""
+
+DOCKER_STUB = """
+import json
+import os
+import socket
+import sys
+from pathlib import Path
+
+sha, *args = sys.argv[1:]
+with Path(os.environ["GATE_EVENTS"]).open("a") as trace:
+    trace.write("docker " + args[0] + "\\n")
+
+if args[:2] == ["image", "inspect"]:
+    print("sha256:" + "d" * 64, json.dumps(["ROLLCALL_COMMIT=" + sha[:8]]))
+elif args[0] == "run":
+    Path(args[args.index("--cidfile") + 1]).write_text("a" * 64)
+    out = Path(next(a for a in args if a.endswith(":/out")).rsplit(":", 1)[0])
+    (out / "results.jsonl").write_text('{"type": "run"}\\n')
+    if os.environ["GATE_HOLD"] == "docker":
+        # Inherit only ordinary stdin; the parent can keep this child alive even after
+        # killing the CLI blocked in subprocess.run(). EOF also releases it on failure.
+        with socket.socket(fileno=0) as control:
+            control.settimeout(60)
+            control.sendall(f"{os.getpid()}\\n".encode())
+            control.recv(1)
+elif args[0] == "inspect":
+    print("false")
+elif args[0] != "rm":
+    sys.exit("unexpected Docker call")
+"""
+
+JUDGE_STUB = """
+import json
+import os
+import socket
+import sys
+from pathlib import Path
+
+with Path(os.environ["GATE_EVENTS"]).open("a") as trace:
+    trace.write("judge\\n")
+assert sys.argv[sys.argv.index("--harness-exit") + 1] == "0"
+if os.environ["GATE_HOLD"] == "judge":
+    with socket.socket(fileno=0) as control:
+        control.settimeout(60)
+        control.sendall(f"{os.getpid()}\\n".encode())
+        control.recv(1)
+Path(sys.argv[sys.argv.index("--out") + 1]).write_text(json.dumps({
+    "verdict": "pass", "tried": 1, "refused": 0, "not_exercisable": 0,
+}))
+"""
+
+PROCESS_TIMEOUT = 15
+WAIT_LINE = b"waiting for another owner-action check"
+
+
+@pytest.fixture
+def cli(og, tmp_path):
+    launcher = tmp_path / "launch_gate.py"
+    launcher.write_text(GATE_LAUNCHER)
+    (tmp_path / "docker_stub.py").write_text(DOCKER_STUB)
+    for folder in (og.skill, og.checks / "judge"):
+        (folder / "judge.py").write_text(JUDGE_STUB)
+
+    def stop(proc):
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate(timeout=PROCESS_TIMEOUT)
+
+    with ExitStack() as cleanup:
+        def start(role, *, stdin=subprocess.DEVNULL, wait=PROCESS_TIMEOUT, hold_stage=""):
+            trace = tmp_path / f"{role}.events"
+            proc = subprocess.Popen(
+                [sys.executable, "-B", str(launcher), str(BIN), str(wait), SHA, IMAGE],
+                env={**os.environ, "GATE_EVENTS": str(trace), "GATE_HOLD": hold_stage},
+                stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            )
+            cleanup.callback(stop, proc)
+            return proc, trace
+
+        def hold(stage="docker"):
+            control, child_socket = socket.socketpair()
+            cleanup.enter_context(control)
+            control.settimeout(PROCESS_TIMEOUT)
+            with child_socket:
+                proc, trace = start("holder", stdin=child_socket, hold_stage=stage)
+            # EOF releases the stand-in even when the PID handshake fails.
+            cleanup.callback(control.close)
+            with control.makefile("rb") as stream:
+                pid = int(stream.readline())
+            pidfd = os.pidfd_open(pid)
+
+            def finish_child():
+                control.close()
+                try:
+                    assert select.select([pidfd], [], [], PROCESS_TIMEOUT)[0], "stand-in child did not exit"
+                finally:
+                    os.close(pidfd)
+
+            cleanup.callback(finish_child)
+            return proc, trace, control, pidfd
+
+        yield start, hold
+
+
+def wait_for_lock_notice(proc):
+    deadline = time.monotonic() + PROCESS_TIMEOUT
+    seen = b""
+    while time.monotonic() < deadline:
+        ready, _, _ = select.select([proc.stdout], [], [], max(0, deadline - time.monotonic()))
+        if not ready:
+            break
+        chunk = os.read(proc.stdout.fileno(), 4096)
+        if not chunk:
+            break
+        seen += chunk
+        if any(WAIT_LINE in line and b"timed out" not in line for line in seen.split(b"\n")[:-1]):
+            return seen
+    pytest.fail(f"CLI never announced the lock wait: {seen.decode(errors='replace')}")
+
+
+def finish_cli(proc, code, seen=b""):
+    rest, _ = proc.communicate(timeout=PROCESS_TIMEOUT)
+    output = (seen + rest).decode(errors="replace")
+    assert proc.returncode == code, output
+    return output
+
+
+def test_same_sha_clis_serialize_before_staging_and_use_capture_added_during_wait(og, cli):
+    start, hold = cli
+    holder, holder_trace, control, _ = hold()
+    assert "docker run" in holder_trace.read_text().splitlines()
+    assert (og.checks / "gate.lock").stat().st_mode & 0o777 == 0o600
+    runs = og.checks / "runs"
+    [first_run] = runs.iterdir()
+
+    waiter, waiter_trace = start("waiter")
+    seen = wait_for_lock_notice(waiter)
+    assert not waiter_trace.exists()  # No mirror/capture reads, staging, Docker, or judge yet.
+    assert list(runs.iterdir()) == [first_run]
+    assert not (og.checks / "runs.jsonl").exists()
+
+    latest = snapshot(og.checks / "corpus" / "latest", "latest-2026-01-06T160000Z", "2026-01-06T16:00:00Z")
+    control.sendall(b"x")
+    finish_cli(holder, 0)
+    output = finish_cli(waiter, 0, seen)
+    assert output.count(WAIT_LINE.decode()) == 1
+
+    first, second = records(og)
+    assert first["sha"] == second["sha"] == SHA
+    assert first["run_id"] == first_run.name and second["run_id"] != first_run.name
+    assert first["snapshots"]["latest"] is None
+    assert second["snapshots"]["latest"]["snapshot"] == latest.stem
+    assert (runs / second["run_id"] / "snapshots" / latest.name).read_bytes() == latest.read_bytes()
+    assert isinstance(second["wait_ms"], int) and second["wait_ms"] > 0
+
+
+@pytest.mark.parametrize("stage", ["docker", "judge"])
+def test_killing_cli_releases_lock_while_its_child_is_still_alive(og, cli, stage):
+    start, hold = cli
+    holder, _, control, child_pidfd = hold(stage)
+    waiter, waiter_trace = start("waiter")
+    seen = wait_for_lock_notice(waiter)
+    assert not waiter_trace.exists()
+
+    holder.kill()
+    assert holder.wait(timeout=PROCESS_TIMEOUT) < 0
+    finish_cli(waiter, 0, seen)
+    assert not select.select([child_pidfd], [], [], 0)[0], "stand-in child exited before the waiter finished"
+    [record] = records(og)
+    assert record["verdict"] == "pass"
+
+    control.sendall(b"x")
+
+
+def test_capped_waiter_exits_cli_2_and_records_once_without_doing_gate_work(og, cli):
+    start, hold = cli
+    holder, _, control, _ = hold()
+    runs = og.checks / "runs"
+    [first_run] = runs.iterdir()
+    waiter, waiter_trace = start("waiter", wait=0.4)
+    seen = wait_for_lock_notice(waiter)
+    output = finish_cli(waiter, 2, seen)
+    [record] = records(og)
+    reason = "timed out waiting for another owner-action check"
+    assert reason in output and reason in record["reason"]
+    assert record["code"] == 2 and record["verdict"] == "cannot_judge" and record["judge_exit"] is None
+    assert isinstance(record["wait_ms"], int) and record["wait_ms"] >= 390
+    assert not waiter_trace.exists()
+    assert list(runs.iterdir()) == [first_run]
+
+    control.sendall(b"x")
+    finish_cli(holder, 0)
+    assert [row["code"] for row in records(og)] == [2, 0]
+
+
+def test_lock_symlink_cannot_be_judged_and_leaves_target_untouched(og, cli, tmp_path):
+    start, _ = cli
+    target = tmp_path / "outside-lock"
+    target.write_text("untouched")
+    link = og.checks / "gate.lock"
+    link.symlink_to(target)
+
+    proc, trace = start("alone")
+    finish_cli(proc, 2)
+    [record] = records(og)
+    assert record["verdict"] == "cannot_judge" and record["reason"]
+    assert not trace.exists()
+    assert link.is_symlink() and target.read_text() == "untouched"

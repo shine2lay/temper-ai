@@ -29,6 +29,9 @@ def fresh_module(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(BIN))
     sys.modules.pop("rollcall_cd_deploy", None)
     cd = importlib.import_module("rollcall_cd_deploy")
+    cd.home = tmp_path / "prod-home"  # where this test's live data is: the database makes it the home
+    (cd.home / "var").mkdir(parents=True)
+    (cd.home / "var" / "rollcall.db").write_bytes(b"synthetic")
     assert cd.STATE_DIR == tmp_path / "state" and cd.CHECKOUT == tmp_path / "rollcall-deploy"
     return cd
 
@@ -42,8 +45,8 @@ def cd(tmp_path, monkeypatch):
     cd.release_result = (0, "live and healthy")
     monkeypatch.setattr(cd, "ensure_clone", lambda: None)
     monkeypatch.setattr(cd, "fetch_head", lambda: A)
-    monkeypatch.setattr(cd, "checkout", lambda sha: cd.checked_out.append(sha))
-    monkeypatch.setattr(cd, "run_release", lambda sha, kind, reason: cd.released.append((sha, kind, reason))
+    monkeypatch.setattr(cd, "checkout", lambda sha, home: cd.checked_out.append(sha))
+    monkeypatch.setattr(cd, "run_release", lambda sha, kind, reason, home: cd.released.append((sha, kind, reason))
                         or cd.release_result)
     fake_gate(cd, monkeypatch)
     return cd
@@ -116,8 +119,8 @@ def test_a_forward_release_hands_deploy_prod_the_owner_action_gate_and_an_undo_n
             return 0
 
     monkeypatch.setattr(cd.subprocess, "Popen", P)
-    cd.run_release(A, "deploy", "master aaaaaaaa")
-    cd.run_release(B, "undo", "money test failed")
+    cd.run_release(A, "deploy", "master aaaaaaaa", cd.home)
+    cd.run_release(B, "undo", "money test failed", cd.home)
     code = seen[0][2]
     assert "gate=rollcall_cd_deploy.owner_action_gate if sys.argv[2] == 'forward' else None" in code
     assert [c[-2] for c in seen] == ["forward", "undo"]
@@ -259,17 +262,17 @@ def test_the_checkout_is_a_plain_clone_detached_at_the_commit_and_clean(repo):
     cd, _, first, second = repo
     assert (cd.CHECKOUT / ".git").is_dir()  # a plain clone, not a wt worktree (whose .git is a file)
     assert cd.fetch_head() == second
-    cd.checkout(first)
+    cd.checkout(first, cd.home)
     assert git("rev-parse", "HEAD", cwd=cd.CHECKOUT) == first
     assert subprocess.run(["git", "symbolic-ref", "-q", "HEAD"], cwd=cd.CHECKOUT).returncode == 1  # detached
     env = cd.CHECKOUT / ".env"
-    assert env.is_symlink() and os.readlink(env) == str(cd.PROD_HOME / ".env")
-    assert os.readlink(cd.CHECKOUT / "fixtures" / "shine_book.json") == str(cd.PROD_HOME / "fixtures" / "shine_book.json")
+    assert env.is_symlink() and os.readlink(env) == str(cd.home / ".env")
+    assert os.readlink(cd.CHECKOUT / "fixtures" / "shine_book.json") == str(cd.home / "fixtures" / "shine_book.json")
     # backup.cold_files too: the live cache the container mounts at /app/data, linked even while absent
     cold = cd.CHECKOUT / "data" / "backtest.db"
-    assert os.readlink(cold) == str(cd.PROD_HOME / "data" / "backtest.db") and not cold.exists()
+    assert os.readlink(cold) == str(cd.home / "data" / "backtest.db") and not cold.exists()
     assert cd.dirty() == ""
-    cd.checkout(second)  # and on to the next, links kept
+    cd.checkout(second, cd.home)  # and on to the next, links kept
     assert git("rev-parse", "HEAD", cwd=cd.CHECKOUT) == second
 
 
@@ -277,7 +280,7 @@ def test_a_checkout_with_changes_is_refused(repo):
     cd, _, first, _ = repo
     (cd.CHECKOUT / "scratch.txt").write_text("left over\n")
     with pytest.raises(cd.CheckoutProblem, match="has changes; refusing to build from it: \\?\\? scratch.txt"):
-        cd.checkout(first)
+        cd.checkout(first, cd.home)
 
 
 def test_a_commit_that_is_not_on_master_is_refused(repo):
@@ -289,9 +292,9 @@ def test_a_commit_that_is_not_on_master_is_refused(repo):
     git("fetch", "--quiet", str(work), "HEAD", cwd=cd.CHECKOUT)  # the object exists, but not on origin/master
     cd.fetch_head()
     with pytest.raises(cd.CheckoutProblem, match="is not a commit on origin/master"):
-        cd.checkout(local_only)
+        cd.checkout(local_only, cd.home)
     with pytest.raises(cd.CheckoutProblem, match="is not a commit on origin/master"):
-        cd.checkout("f" * 40)
+        cd.checkout("f" * 40, cd.home)
     assert git("rev-parse", "HEAD", cwd=cd.CHECKOUT) == second  # untouched
 
 
@@ -299,13 +302,13 @@ def test_a_real_file_where_a_live_link_belongs_is_refused(repo):
     cd, _, first, _ = repo
     (cd.CHECKOUT / ".env").write_text("A_COPY=1\n")  # gitignored, so not "changes": still refused
     with pytest.raises(cd.CheckoutProblem, match="is a file of its own"):
-        cd.checkout(first)
+        cd.checkout(first, cd.home)
 
 
 def test_a_deploy_from_a_dirty_clone_is_refused_before_any_release(repo, monkeypatch, capsys):
     cd, _, _, second = repo
     released = []
-    monkeypatch.setattr(cd, "run_release", lambda sha, kind, reason: released.append(sha) or (0, "ok"))
+    monkeypatch.setattr(cd, "run_release", lambda sha, kind, reason, home: released.append(sha) or (0, "ok"))
     (cd.CHECKOUT / "scratch.txt").write_text("left over\n")
     assert cd.deploy(second, "deploy", "by hand") == 1
     out = capsys.readouterr().out
@@ -341,17 +344,17 @@ def test_the_release_runs_deploy_prod_from_the_clone_with_the_live_home(tmp_path
             return 1
 
     monkeypatch.setattr(cd.subprocess, "Popen", P)
-    code, why = cd.run_release(A, "undo", "money test failed on bbbbbbbb")
+    code, why = cd.run_release(A, "undo", "money test failed on bbbbbbbb", cd.home)
     assert code == 1 and why == "/api/health says ok=False"
     # --kind undo is release_prod's kind undo, the reason goes to its tag; each its own argument
     assert seen["cmd"][-3:] == [A, "undo", "money test failed on bbbbbbbb"]
     assert "epd_loop.release_prod(sys.argv[1], kind=sys.argv[2], reason=sys.argv[3], gate=" in seen["cmd"][2]
     seen.clear()
-    cd.run_release(A, "deploy", "master aaaaaaaa")
+    cd.run_release(A, "deploy", "master aaaaaaaa", cd.home)
     assert seen["cmd"][-3:] == [A, "forward", "master aaaaaaaa"]
     assert seen["cwd"] == BIN
     assert seen["env"]["EPD_REPO_CHECKOUT"] == str(cd.CHECKOUT)
-    assert seen["env"]["EPD_PROD_HOME"] == str(cd.PROD_HOME)
+    assert seen["env"]["EPD_PROD_HOME"] == str(cd.home)
 
 
 def test_the_hook_finds_host_tools_without_a_login_path(tmp_path, monkeypatch):

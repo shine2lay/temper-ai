@@ -202,10 +202,9 @@ def test_no_live_database_file_means_no_start(L, prod, capsys):
     for p in L.PROD_DB.parent.glob("rollcall.db*"):
         p.unlink()
     code, said = release(L, capsys)
-    assert code == 1
-    assert prod.steps() == ["backup", "snapshot"] and prod.up_env == [] and prod.image == OLD
-    assert f"refusing to release {REF[:12]}: no verified copy of the live database to start from" in said
-    assert "is not a regular file" in said and "nothing was changed" in said
+    assert code == L.DEPLOY_STOPPED  # a home without its database is no home: nothing is even looked at
+    assert prod.steps() == [] and prod.up_env == [] and prod.image == OLD
+    assert "is missing or empty" in said and "nothing was changed" in said
 
 
 def test_a_stale_copy_means_no_start(L, prod, capsys, monkeypatch):

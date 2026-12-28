@@ -293,9 +293,15 @@ What stays here, as `wt deploy`'s hooks:
   critical --repo --run --head --list` (wt.yaml's `ci.critical_check`), by
   RollCall's `scripts/money-tests.toml`.
 - It builds from its own plain clone, `/home/shinelay/rollcall-deploy`,
-  detached at the commit and clean; the live data stays where it is,
-  `/home/shinelay/rollcall/var` at `/data` (rollcall's
-  `deploy/compose.live.yaml`, `EPD_PROD_HOME`).
+  detached at the commit and clean; the live data stays where it is: in
+  `~/rollcall` or `~/live-data/rollcall`, whichever holds the database when
+  the release starts (`rollcall_home.py`; in both or in neither the release
+  is refused, nothing changed), its `var/` at `/data` (rollcall's
+  `deploy/compose.live.yaml`).
+- `rollcall_live_data_move.py move | check | back --live` moves that data
+  out of the code folder, checks it, or takes it back. It holds the
+  release's two locks, can be started again after a stop at any step, and
+  has a `--rehearsal` mode that reaches nothing live.
 - One deploy at a time on the machine: `deploy_prod` holds
   `~/.local/state/rollcall-cd/deploy.lock` for the whole release and exits 75
   while another holds it, so the loop's own deploy after a merge and this one

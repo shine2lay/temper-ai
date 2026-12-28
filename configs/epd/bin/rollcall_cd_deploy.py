@@ -28,14 +28,15 @@ What this adds for RollCall, and nothing more:
   * the clone: a plain clone (not a wt worktree, so `wt gc` never touches it), clean, detached at S, S on
     origin/master;
   * the live files: each file standee.yaml's backup lists, linked from the clone to the live one in
-    EPD_PROD_HOME, so the nightly `standee backup` (which copies them from where the environment was last
+    the live home, so the nightly `standee backup` (which copies them from where the environment was last
     stood up) keeps finding the live master key and book;
   * the release: epd_loop.release_prod with the clone as EPD_REPO_CHECKOUT and the live home, its output
     passed through, given owner_action_gate as its candidate gate for --kind deploy.
 
-The live data comes by absolute path (EPD_PROD_HOME, rollcall's deploy/compose.live.yaml): the standee env
-rollcall-prod, its container and port 8020, /home/shinelay/rollcall/var at /data and
-/home/shinelay/rollcall/.env. ~/rollcall is never checked out to another commit.
+The live data comes by absolute path (rollcall's deploy/compose.live.yaml): the standee env rollcall-prod, its
+container and port 8020, <home>/var at /data and <home>/.env. The home is ~/rollcall or ~/live-data/rollcall,
+whichever holds the database when the release starts (rollcall_home; EPD_PROD_HOME names one instead); in both
+or in neither the release is refused, nothing changed. ~/rollcall is never checked out to another commit.
 """
 
 from __future__ import annotations
@@ -54,6 +55,7 @@ from pathlib import Path
 BIN = Path(__file__).resolve().parent
 sys.path.insert(0, str(BIN))
 
+import rollcall_home  # noqa: E402
 import rollcall_owner_gate  # noqa: E402
 
 EXTRA_PATH = [str(Path.home() / ".local" / "bin"), "/usr/local/bin", "/usr/bin", "/bin"]
@@ -61,7 +63,6 @@ os.environ["PATH"] = os.pathsep.join(
     dict.fromkeys([p for p in os.environ.get("PATH", "").split(os.pathsep) if p] + EXTRA_PATH)
 )
 CHECKOUT = Path(os.environ.get("ROLLCALL_CD_CHECKOUT", "/home/shinelay/rollcall-deploy"))
-PROD_HOME = Path(os.environ.get("EPD_PROD_HOME", "/home/shinelay/rollcall"))
 REPO_URL = os.environ.get("EPD_REPO_URL", "git@github.com:shine2lay/rollcall.git")
 BRANCH = os.environ.get("EPD_BASE_BRANCH", "master")
 #: Held by the release that is using CHECKOUT's tree (0700 directory, shared with rollcall_cd_notify's outbox).
@@ -101,10 +102,11 @@ def git(*args: str, cwd: Path | None = None) -> str:
     return r.stdout.strip()
 
 
-def run_release(sha: str, kind: str, reason: str) -> tuple[int, str]:
-    """epd_loop.release_prod(sha, kind=RELEASE_KIND[kind], reason=reason) from CHECKOUT, its output passed
-    through; (exit code, why it ended). --kind deploy gives it owner_action_gate as the candidate gate."""
-    env = dict(os.environ, EPD_REPO_CHECKOUT=str(CHECKOUT), EPD_PROD_HOME=str(PROD_HOME))
+def run_release(sha: str, kind: str, reason: str, home: Path) -> tuple[int, str]:
+    """epd_loop.release_prod(sha, kind=RELEASE_KIND[kind], reason=reason) from CHECKOUT with the live
+    data in `home`, its output passed through; (exit code, why it ended). --kind deploy gives it
+    owner_action_gate as the candidate gate."""
+    env = dict(os.environ, EPD_REPO_CHECKOUT=str(CHECKOUT), EPD_PROD_HOME=str(home))
     code = ("import sys, epd_loop, rollcall_cd_deploy; "
             "epd_loop.release_prod(sys.argv[1], kind=sys.argv[2], reason=sys.argv[3], "
             "gate=rollcall_cd_deploy.owner_action_gate if sys.argv[2] == 'forward' else None)")
@@ -163,8 +165,9 @@ def dirty() -> str:
     return git("status", "--porcelain")
 
 
-def checkout(sha: str) -> None:
-    """CHECKOUT detached at `sha`, clean, `sha` on origin/BRANCH; CheckoutProblem otherwise."""
+def checkout(sha: str, home: Path) -> None:
+    """CHECKOUT detached at `sha`, clean, `sha` on origin/BRANCH, its live files linked to `home`;
+    CheckoutProblem otherwise."""
     if listed := dirty():
         raise CheckoutProblem(f"{CHECKOUT} has changes; refusing to build from it: {listed.splitlines()[0]}")
     try:
@@ -175,14 +178,14 @@ def checkout(sha: str) -> None:
     head = git("rev-parse", "HEAD")
     if head != sha:
         raise CheckoutProblem(f"{CHECKOUT} is at {head[:12]} after checking out {sha[:12]}")
-    link_live_files()
+    link_live_files(home)
     if listed := dirty():
         raise CheckoutProblem(f"{CHECKOUT} is not clean at {sha[:12]}: {listed.splitlines()[0]}")
 
 
-def link_live_files() -> None:
+def link_live_files(home: Path) -> None:
     """Each file standee.yaml's backup lists (`files` and `cold_files`), linked from CHECKOUT to the
-    live one in PROD_HOME.
+    live one in `home`.
 
     `standee backup` copies those files (the master key in .env, the backtest cache in data/) from the
     directory the environment was last stood up from. Once that is CHECKOUT, each must lead to the live
@@ -193,7 +196,7 @@ def link_live_files() -> None:
 
     backup = (yaml.safe_load((CHECKOUT / "standee.yaml").read_text()) or {}).get("backup") or {}
     for name in [*(backup.get("files") or []), *(backup.get("cold_files") or [])]:
-        link, target = CHECKOUT / name, PROD_HOME / name
+        link, target = CHECKOUT / name, home / name
         if link.is_symlink():
             if os.readlink(link) == str(target):
                 continue
@@ -235,14 +238,15 @@ def deploy(sha: str, kind: str, reason: str) -> int:
             print(f"rollcall_cd_deploy: another release is using {CHECKOUT}; nothing was changed", flush=True)
             return DEPLOY_BUSY
         try:
+            home = rollcall_home.find(os.environ)  # inside the lock: the move holds it too
             ensure_clone()
             fetch_head()
-            checkout(sha)
-        except CheckoutProblem as e:  # before the release: nothing changed
+            checkout(sha, home)
+        except (CheckoutProblem, rollcall_home.HomeRefused) as e:  # before the release: nothing changed
             print(f"rollcall_cd_deploy: refused: {e}", flush=True)
             return 1
         started = time.monotonic()
-        code, why = run_release(sha, kind, reason)
+        code, why = run_release(sha, kind, reason, home)
         print(f"rollcall_cd_deploy: {kind} of {sha[:12]} took {time.monotonic() - started:.0f}s "
               f"(exit {code})", flush=True)
     if code == DEPLOY_STOPPED:  # the candidate did not pass: the same exit as a gate stop always had

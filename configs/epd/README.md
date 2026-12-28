@@ -189,6 +189,9 @@ Configuration is environment variables, all with defaults for RollCall:
 `EPD_WORKSPACES`, `EPD_PROD_ENV`, `EPD_PROD_CONTAINER`, `EPD_PROD_ENV_FILE`,
 `EPD_QA_EMAIL`, `EPD_QA_PASSWORD`, `TEMPER_API`.
 
+Where RollCall's live data is needs no setting: the release tools take the one of its two
+places that holds the database (`bin/rollcall_home.py`; `EPD_PROD_HOME` names one instead).
+
 ## What it costs
 
 One full bet, measured 2026-09-20 (Opus 5 for the build stages, Fable 5.1 for the

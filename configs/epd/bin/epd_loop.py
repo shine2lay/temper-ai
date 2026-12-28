@@ -124,13 +124,47 @@ PROD_CONTAINER = os.environ.get("EPD_PROD_CONTAINER", "rollcall-prod-rollcall-1"
 # data/. Not the checkout it is built from: rollcall's deploy/compose.live.yaml (tier prod) mounts
 # ${ROLLCALL_HOME}/var at /data by absolute path, so a release may be built from any clean checkout
 # (REPO_CHECKOUT; the continuous deployer's is ~/rollcall-deploy) and still open the owner's database.
-# Every standee call this driver makes reads ROLLCALL_HOME from here (`standee rollback` re-reads it
-# when it recreates the container), so it is set for the whole process.
-PROD_HOME = Path(os.environ.get("EPD_PROD_HOME", "/home/shinelay/rollcall"))
-os.environ["ROLLCALL_HOME"] = str(PROD_HOME)
+# Which of its two places it is in is looked up when a live action starts (use_live_home), never here:
+# the folder may move between two releases, and tests and CI have neither place. EPD_PROD_HOME names one
+# instead. Until then PROD_HOME is None, and so are the two paths under it.
+PROD_HOME: Path | None = None
 # The live server's env file: its compose reads it (PROD_HOME/.env, deploy/compose.live.yaml), so a
 # secret put here reaches the container without ever appearing in a command line.
-PROD_ENV_FILE = Path(os.environ.get("EPD_PROD_ENV_FILE", str(PROD_HOME / ".env")))
+PROD_ENV_FILE: Path | None = None
+#: The live database on the host: deploy/compose.live.yaml mounts PROD_HOME/var at /data.
+PROD_DB: Path | None = None
+
+
+def _live_paths(home: Path) -> None:
+    """The live data is in `home`: for this driver, and as ROLLCALL_HOME for every standee call it makes
+    (`standee rollback` reads it again when it recreates the container)."""
+    global PROD_HOME, PROD_ENV_FILE, PROD_DB
+    PROD_HOME = home
+    PROD_ENV_FILE = Path(os.environ.get("EPD_PROD_ENV_FILE") or home / ".env")
+    PROD_DB = Path(os.environ.get("EPD_PROD_DB") or home / "var" / "rollcall.db")
+    os.environ["ROLLCALL_HOME"] = str(home)
+
+
+if os.environ.get("EPD_PROD_HOME"):
+    _live_paths(Path(os.environ["EPD_PROD_HOME"]))
+
+
+def use_live_home() -> Path:
+    """Look up where the live data is now (rollcall_home: the one place that holds the database) and use it for
+    everything that follows. Dies, nothing changed, when it is in both places or in neither."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import rollcall_home
+
+    try:
+        home = rollcall_home.find(os.environ)
+    except rollcall_home.HomeRefused as e:
+        die(f"{e}; nothing was changed", DEPLOY_STOPPED)
+    _live_paths(home)
+    return home
+
+
 # One production deploy at a time on this machine: the loop's own deploy after a merge and `wt deploy`'s
 # release hook (configs/epd/bin/rollcall_cd_deploy.py deploy) both go through deploy_prod, which
 # holds this lock for the whole release, undo included, and refuses to start while another holds it.
@@ -144,7 +178,8 @@ DEPLOY_REFUSED = 76
 #: deploy_prod's exit code when the commit asked for is the one live now: nothing to release, nothing changed.
 DEPLOY_ALREADY_LIVE = 77
 #: deploy_prod's exit code when a release with a candidate gate stopped before prod: its one candidate image
-#: did not build, could not be shown to be the commit, or its gate blocked or could not judge. Nothing changed.
+#: did not build, could not be shown to be the commit, or its gate blocked or could not judge; or when the live
+#: data was not found in exactly one place (use_live_home) or has no settings file. Nothing changed.
 DEPLOY_STOPPED = 78
 #: Where the release tags go: origin of REPO_CHECKOUT (shine2lay/rollcall), as prod/<UTC yyyymmdd-hhmm>.
 RELEASE_TAG_PREFIX = "prod/"
@@ -973,14 +1008,24 @@ def ensure_qa_password() -> str:
     and the live server is on the open internet, so the seed refuses the default
     there. The loop makes one secret instead, stores it where only the owner and
     the container can read it, and never prints it.
+
+    The file holds the live server's keys, so it is only ever added to, never made here: a
+    missing one means the live data is not where this looks, and a new one would hide that.
     """
-    text = PROD_ENV_FILE.read_text() if PROD_ENV_FILE.exists() else ""
+    if not os.environ.get("EPD_PROD_ENV_FILE"):
+        use_live_home()
+    try:
+        text = PROD_ENV_FILE.read_text()
+    except (FileNotFoundError, NotADirectoryError):
+        die(f"RollCall's live settings file {PROD_ENV_FILE} is missing; it is never made here, nothing was changed",
+            DEPLOY_STOPPED)
     for line in text.splitlines():
         if line.startswith("ROLLCALL_QA_PASSWORD="):
             return line.split("=", 1)[1].strip()
     import secrets
     pw = secrets.token_urlsafe(24)
-    with PROD_ENV_FILE.open("a") as f:
+    # no O_CREAT: gone since it was read is an error here, not a new file
+    with os.fdopen(os.open(PROD_ENV_FILE, os.O_WRONLY | os.O_APPEND), "a") as f:
         if text and not text.endswith("\n"):
             f.write("\n")
         f.write("# The QA tenant's login on the live server (paper adapters only; see tenancy/seed.py).\n")
@@ -1976,8 +2021,6 @@ def tag_release(ref: str, kind: str, previous: str, reason: str, backups: list[t
 # is lost), then the previous images, and checks health and the file. When the fence does not hold, the
 # database is left as it is and the undo says it is incomplete: never an old copy over accepted writes.
 
-#: The live database on the host: deploy/compose.live.yaml mounts PROD_HOME/var at /data.
-PROD_DB = Path(os.environ.get("EPD_PROD_DB", str(PROD_HOME / "var" / "rollcall.db")))
 #: Where each release attempt's copy lives (0700): <store>/<attempt>/rollcall.db and its manifest.json.
 RELEASE_DB_STORE = Path(os.environ.get("EPD_RELEASE_DB_STORE", str(DEPLOY_LOCK.parent / "release-db")))
 #: Seconds the app gets to stop before an undo compares and restores the database.
@@ -2215,6 +2258,7 @@ def deploy_prod(ref: str, kind: str = "forward", reason: str = "", gate=None) ->
     if gate is not None and kind != "forward":
         die(f"deploy_prod: a candidate gate is for a forward release, not {kind!r}; nothing was changed")
     with deploy_lock():
+        use_live_home()  # inside the lock: rollcall_live_data_move.py holds it while it moves the data
         return _deploy_prod(ref, kind, reason, gate)
 
 

@@ -51,6 +51,7 @@ def L(tmp_path, monkeypatch):
     # Nothing in a test may reach either.
     monkeypatch.setenv("EPD_REPO_CHECKOUT", str(tmp_path / "checkout"))
     monkeypatch.setenv("EPD_PROD_ENV_FILE", str(tmp_path / "prod.env"))
+    (tmp_path / "prod.env").write_text("")  # it is only ever added to, never made
     # The live data's home (var/ is the database) and the one-deploy-at-a-time lock: real paths on
     # this machine, so a temporary one here. ROLLCALL_HOME is set by the driver on import, and
     # monkeypatch puts the process's own value back afterwards.

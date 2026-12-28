@@ -130,7 +130,7 @@ def prod(L, tmp_path, monkeypatch):
     p = CandidateProd(L, tmp_path)
     for name, value in [("sh", p.sh), ("wait_for_url", p.wait_for_url), ("prod_api_health", p.api_health),
                         ("ensure_qa_password", lambda: p.ran.append("qa password") or "not-a-password"),
-                        ("planned_mount_problem", lambda: None), ("prod_health_commit", p.health_commit),
+                        ("planned_mounts", lambda: (None, False)), ("prod_health_commit", p.health_commit),
                         ("tell_rollcall", p.told.append), ("clock_seconds", lambda: p.clock),
                         ("release_time", lambda: L.dt.datetime(2026, 12, 18, 20, 31, 7, tzinfo=L.dt.UTC)),
                         ("HEALTH_TRIES", 3), ("prod_compose_spec", lambda: (FILES, "rollcall")),

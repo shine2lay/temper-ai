@@ -293,7 +293,8 @@ def prod(L, tmp_path, monkeypatch):
     monkeypatch.setattr(L, "wait_for_url", p.wait_for_url)
     monkeypatch.setattr(L, "prod_api_health", p.api_health)
     monkeypatch.setattr(L, "ensure_qa_password", lambda: "not-a-password")
-    monkeypatch.setattr(L, "planned_mount_problem", lambda: None)  # its own tests: test_one_deploy_at_a_time
+    p.plan_mounts = L.planned_mounts
+    monkeypatch.setattr(L, "planned_mounts", lambda: (None, False))  # its own tests below
     monkeypatch.setattr(L, "prod_health_commit", p.health_commit)
     monkeypatch.setattr(L, "tell_rollcall", p.told.append)
     monkeypatch.setattr(L, "clock_seconds", lambda: p.clock)
@@ -538,15 +539,17 @@ def test_the_lock_is_the_one_the_continuous_deployer_names(L):
 
 
 class Compose:
-    """`docker compose ... config --format json` as planned_mount_problem asks it."""
+    """`docker compose ... config --format json` as planned_mounts asks it."""
 
-    def __init__(self, source):
-        self.source, self.cmds = source, []
+    def __init__(self, source, fixtures=None):
+        self.source, self.fixtures, self.cmds = source, fixtures, []
 
     def run(self, cmd, **kw):
         self.cmds.append(cmd)
         assert cmd[:2] == ["docker", "compose"] and cmd[-3:] == ["config", "--format", "json"], cmd
         vols = [{"type": "bind", "source": self.source, "target": "/data"}] if self.source else []
+        if self.fixtures is not None:
+            vols.append({"type": "bind", "source": self.fixtures, "target": "/app/fixtures"})
         return subprocess.CompletedProcess(cmd, 0, json.dumps({"services": {"rollcall": {"volumes": vols}}}), "")
 
 
@@ -560,7 +563,7 @@ def test_a_tree_that_mounts_the_live_data_by_its_own_path_may_be_released(L, mon
     tree(L, ["deploy/compose.yaml", "deploy/compose.live.yaml"])
     c = Compose(str((L.PROD_HOME / "var").resolve()))
     monkeypatch.setattr(L.subprocess, "run", c.run)
-    assert L.planned_mount_problem() is None
+    assert L.planned_mounts() == (None, False)
     cmd = c.cmds[0]
     assert cmd[cmd.index("--project-directory") + 1] == str(L.REPO_CHECKOUT)
     assert [cmd[i + 1] for i, a in enumerate(cmd) if a == "-f"] == [
@@ -573,12 +576,13 @@ def test_a_tree_from_before_the_live_paths_is_refused_before_anything_changes(L,
     c = Compose(str(L.REPO_CHECKOUT / "var"))
     with monkeypatch.context() as m:
         m.setattr(L.subprocess, "run", c.run)
-        problem = L.planned_mount_problem()
+        problem, fixtures = L.planned_mounts()
+        assert not fixtures
     prod = request.getfixturevalue("prod")  # the fake prod, whose own stub answers None
     assert problem and "would mount" in problem and "predates deploy/compose.live.yaml" in problem
     assert [cmd[i + 1] for cmd in c.cmds for i, a in enumerate(cmd) if a == "-f"] == [
         str(L.REPO_CHECKOUT / "deploy/compose.yaml")]  # the top-level compose, tier prod naming none
-    monkeypatch.setattr(L, "planned_mount_problem", lambda: problem)
+    monkeypatch.setattr(L, "planned_mounts", lambda: (problem, False))
     died, said = release(L, capsys)
     assert died and prod.steps() == []
     assert f"refusing to release {REF[:12]}" in said and "nothing was changed" in said
@@ -586,7 +590,72 @@ def test_a_tree_from_before_the_live_paths_is_refused_before_anything_changes(L,
 
 def test_a_tree_without_a_standee_file_is_refused(L):
     L.REPO_CHECKOUT.mkdir(parents=True, exist_ok=True)
-    assert "could not read" in L.planned_mount_problem()
+    problem, fixtures = L.planned_mounts()
+    assert "could not read" in problem and not fixtures
+
+
+@pytest.mark.parametrize("layout", ["home-mount", "unrelated-mount", "no-mount"])
+def test_only_the_targets_legacy_home_mount_triggers_restoration(L, prod, monkeypatch, tmp_path, capsys, layout):
+    tree(L, ["deploy/compose.yaml", "deploy/compose.live.yaml"])
+    folder = L.PROD_HOME / "fixtures"
+    source = {"home-mount": str(folder), "unrelated-mount": str(tmp_path / "other"), "no-mount": None}[layout]
+    c = Compose(str((L.PROD_HOME / "var").resolve()), source)
+    monkeypatch.setattr(L.subprocess, "run", c.run)
+    monkeypatch.setattr(L, "planned_mounts", prod.plan_mounts)
+    record = tmp_path / "release-notes.json"
+    monkeypatch.setenv("DEPLOY_RECORD_NOTES", str(record))
+    if layout == "home-mount":
+        # A non-directory at this path makes the copy fail without changing permissions or needing root.
+        folder.write_text("keep me")
+
+    def at_start(_db):
+        if layout == "home-mount":
+            notes = json.loads(record.read_text())["rollcall_fixtures"]
+            assert notes["status"] == "warning"
+            for name in ("example_book.json", "empty_book.json"):
+                assert any(f"fixtures/{name}:" in line and "NotADirectoryError" in line for line in notes["warnings"])
+        else:
+            assert not folder.exists() and not record.exists()
+
+    prod.on_start = at_start
+    code, said = release_code(L, capsys, kind="undo")
+    assert code is None and prod.image == NEW, said
+    if layout == "home-mount":
+        assert "fixtures/example_book.json:" in said and "fixtures/empty_book.json:" in said
+        assert "continuing the release" in said and "sample-book warnings above" in said
+        assert folder.read_text() == "keep me"
+    else:
+        assert not folder.exists() and not record.exists()
+        assert "sample-book warnings" not in said
+
+
+def test_successful_legacy_start_in_checkout_home_records_the_sweep_note(L, monkeypatch, tmp_path, request):
+    home = tmp_path / "rollcall"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("EPD_PROD_HOME", str(home))
+    L._live_paths(home)
+    prod = request.getfixturevalue("prod")
+    monkeypatch.setattr(L, "planned_mounts", lambda: (None, True))
+    record = tmp_path / "release-notes.json"
+    monkeypatch.setenv("DEPLOY_RECORD_NOTES", str(record))
+    books = {"example_book.json": b'{"book":1}\n', "empty_book.json": b'{"book":0}\n'}
+
+    def git_blob(cmd, cwd, **kw):
+        assert cmd[:3] == ["git", "cat-file", "blob"] and cwd == L.REPO_CHECKOUT
+        ref, path = cmd[-1].split(":", 1)
+        assert ref == REF and path.startswith("fixtures/")
+        return subprocess.CompletedProcess(cmd, 0, books[path.removeprefix("fixtures/")])
+
+    def at_start(_db):
+        for name, content in books.items():
+            assert (home / "fixtures" / name).read_bytes() == content
+        note = json.loads(record.read_text())["rollcall_fixtures"]
+        assert "daily sweep can report them" in note["checkout_note"] and "warnings" not in note
+
+    monkeypatch.setattr(L.subprocess, "run", git_blob)
+    prod.on_start = at_start
+    assert L.deploy_prod(REF, kind="undo").startswith("prod/")
+    assert not (home / ".git").exists()
 
 
 def test_every_standee_call_sees_the_live_data_home(L):

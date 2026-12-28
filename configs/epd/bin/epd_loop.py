@@ -2213,32 +2213,57 @@ def deploy_lock():
         os.close(fd)
 
 
-def planned_mount_problem() -> str | None:
-    """None when the tree in REPO_CHECKOUT would mount PROD_HOME/var at /data, else why not.
+def planned_mounts() -> tuple[str | None, bool]:
+    """(Database mount problem or None, whether the target mounts the home's sample-book folder).
 
-    Asked of compose itself, with the files standee.yaml names for tier prod, before anything is
-    changed: a tree from before deploy/compose.live.yaml mounts ./var of whatever checkout it runs
-    from, an empty database outside ~/rollcall, and `standee rollback` would recreate the old images
-    with the same files.
+    Ask compose itself, using the clean target commit's tier-prod files, not the running container
+    or the current main branch. A tree from before deploy/compose.live.yaml could mount an empty
+    database in the release checkout rather than the live one.
     """
     try:
         files, _service = prod_compose_spec()
     except ValueError as e:
-        return str(e)
+        return str(e), False
     cmd = ["docker", "compose", "--project-directory", str(REPO_CHECKOUT)]
     for f in files:
         cmd += ["-f", str(REPO_CHECKOUT / f)]
     r = subprocess.run([*cmd, "config", "--format", "json"], text=True, capture_output=True)
     if r.returncode != 0:
-        return f"`docker compose config` on {REPO_CHECKOUT} exited {r.returncode}: {_last_line(r.stderr)}"
+        return f"`docker compose config` on {REPO_CHECKOUT} exited {r.returncode}: {_last_line(r.stderr)}", False
+    volumes = [v for svc in (json.loads(r.stdout).get("services") or {}).values() for v in svc.get("volumes") or []]
     want = str((PROD_HOME / "var").resolve())
-    sources = [v.get("source") for svc in (json.loads(r.stdout).get("services") or {}).values()
-               for v in svc.get("volumes") or [] if v.get("target") == "/data"]
+    sources = [v.get("source") for v in volumes if v.get("target") == "/data"]
     if want not in sources:
         return (f"the tree in {REPO_CHECKOUT} would mount {', '.join(map(str, sources)) or 'nothing'} at /data, "
                 f"not {want} (its standee.yaml tier prod: {', '.join(files)}); it predates deploy/compose.live.yaml "
-                f"or ROLLCALL_HOME is wrong")
-    return None
+                f"or ROLLCALL_HOME is wrong"), False
+    fixtures = os.path.abspath(PROD_HOME / "fixtures")
+    return None, any(v.get("type") == "bind" and v.get("target") == "/app/fixtures" and v.get("source") == fixtures
+                     for v in volumes)
+
+
+def restore_release_fixtures(ref: str) -> bool:
+    """Restore missing books and record any warning without turning it into a failed deploy."""
+    import rollcall_fixtures
+
+    created, warnings = rollcall_fixtures.restore(REPO_CHECKOUT, ref, PROD_HOME)
+    for name in created:
+        log(f"restored fixtures/{name} from {ref[:12]}")
+    for warning in warnings:
+        log(f"WARNING: sample books for {ref[:12]}: {warning}; continuing the release")
+    notes: dict[str, str | list[str]] = {"status": "warning", "warnings": warnings} if warnings else {}
+    if created and PROD_HOME == Path.home() / "rollcall":
+        note = ("Restored sample books in the main checkout's fixtures folder may be untracked. "
+                "The daily sweep can report them; no ignore rules were changed.")
+        log(note)
+        notes["checkout_note"] = note
+    if notes and (path := os.environ.get("DEPLOY_RECORD_NOTES")):
+        try:
+            Path(path).write_text(json.dumps({"rollcall_fixtures": notes}) + "\n", encoding="utf-8")
+        except OSError as e:
+            log(f"WARNING: could not save sample-book notes to the release record ({type(e).__name__}, "
+                f"errno {e.errno}); see the warnings in this log; continuing the release")
+    return bool(warnings)
 
 
 def deploy_prod(ref: str, kind: str = "forward", reason: str = "", gate=None) -> str | None:
@@ -2433,14 +2458,14 @@ def _deploy_prod(ref: str, kind: str = "forward", reason: str = "", gate=None) -
     continuous deployer) -- the tree IS the commit, asserted here rather than
     assumed. Tier prod layers deploy/compose.live.yaml over the lines above,
     which names the live data by absolute path (PROD_HOME), and
-    planned_mount_problem refuses any tree that would mount anything else.
+    planned_mounts refuses any tree that would mount anything else.
     """
     head = sh(["git", "rev-parse", "HEAD"], cwd=REPO_CHECKOUT).stdout.strip()
     if head != ref:
         die(f"{REPO_CHECKOUT} is at {head[:12]}, not the commit being shipped ({ref[:12]})")
     if sh(["git", "status", "--porcelain"], cwd=REPO_CHECKOUT).stdout.strip():
         die(f"{REPO_CHECKOUT} has uncommitted changes; the live product is built from this tree")
-    problem = planned_mount_problem()
+    problem, mounts_fixtures = planned_mounts()
     if problem:
         die(f"refusing to release {ref[:12]}: {problem}; nothing was changed")
     running = running_commit(prod_labels())
@@ -2465,6 +2490,7 @@ def _deploy_prod(ref: str, kind: str = "forward", reason: str = "", gate=None) -
     stage, restore_from, heads = "starting the new images (`standee up`)", None, ()
     if candidate:
         stage = f"putting the gated candidate {_short_image(candidate)} live (`standee up --no-build`)"
+    fixture_warning = mounts_fixtures and restore_release_fixtures(ref)
     try:
         if candidate:
             up_candidate(ref, candidate, was_running)
@@ -2515,7 +2541,8 @@ def _deploy_prod(ref: str, kind: str = "forward", reason: str = "", gate=None) -
         undo_release(ref, stage, str(e), was_running, restore_from, attempt)
     except Exception as e:  # any failure after the first change is undone, expected or not
         undo_release(ref, stage, str(e), was_running, restore_from, attempt)
-    log(f"release of {ref[:12]} is live and healthy: /api/health ok, database at head ({', '.join(heads)})")
+    warning = "; sample-book warnings above" if fixture_warning else ""
+    log(f"release of {ref[:12]} is live and healthy: /api/health ok, database at head ({', '.join(heads)}){warning}")
     release_db().discard(attempt.snapshot)  # live and healthy: the attempt's copy is not needed
     return tag_release(ref, kind, previous, reason, backups)
 

@@ -36,7 +36,9 @@ What this adds for RollCall, and nothing more:
 The live data comes by absolute path (rollcall's deploy/compose.live.yaml): the standee env rollcall-prod, its
 container and port 8020, <home>/var at /data and <home>/.env. The home is ~/rollcall or ~/live-data/rollcall,
 whichever holds the database when the release starts (rollcall_home; EPD_PROD_HOME names one instead); in both
-or in neither the release is refused, nothing changed. ~/rollcall is never checked out to another commit.
+or in neither the release is refused, nothing changed. If the target still mounts the home's fixtures folder,
+the driver restores missing sample books before start. Copy failures are logged and put in the wt release record
+without stopping the release. ~/rollcall is never checked out to another commit.
 """
 
 from __future__ import annotations

@@ -19,6 +19,7 @@ import pytest
 BIN = Path(__file__).resolve().parents[2] / "configs" / "epd" / "bin"
 SHA = "c" * 40
 IMAGE = "rollcall:rollcall-staging"
+CID = "a" * 64
 
 
 def digest(path: Path) -> str:
@@ -69,6 +70,8 @@ def og(tmp_path, monkeypatch):
     (skill / "pins.json").write_text(json.dumps({"files": {rel: digest(harness / rel) for rel in PINNED}}))
     monkeypatch.setattr(og, "now", lambda: datetime(2026, 1, 7, 18, 0, tzinfo=UTC))  # a Wednesday
     og.calls, og.built_at, og.judge_code, og.harness_code = [], SHA[:8], og.PASS, 0
+    og.oom_state, og.inspect_code, og.cleanup_code = "false", 0, 0
+    og.write_cid = True
     verdicts = {og.PASS: {"verdict": "pass", "expected": 3, "tried": 3, "refused": 1, "allowed_refusals": 1,
                           "blocked": 0, "not_exercisable": 0, "extra": 0, "blocked_items": []},
                 og.BLOCK: {"verdict": "block", "expected": 3, "tried": 3, "refused": 1, "allowed_refusals": 0,
@@ -83,12 +86,18 @@ def og(tmp_path, monkeypatch):
             env = ["PATH=/usr/bin", f"ROLLCALL_COMMIT={og.built_at}"]
             return subprocess.CompletedProcess(args, 0, f"sha256:{'d' * 64} {json.dumps(env)}\n", "")
         if args[0] == "run":
+            if og.write_cid:
+                Path(args[args.index("--cidfile") + 1]).write_text(CID)
             if og.harness_code == "timeout":
                 raise subprocess.TimeoutExpired(args, timeout)
             out = Path(next(a for a in args if a.endswith(":/out")).rsplit(":", 1)[0])
             (out / "results.jsonl").write_text('{"type": "run"}\n')
             return subprocess.CompletedProcess(args, og.harness_code, "ran\n", "")
-        return subprocess.CompletedProcess(args, 0, "", "")
+        if args == ("inspect", "--format", "{{.State.OOMKilled}}", CID):
+            return subprocess.CompletedProcess(args, og.inspect_code, f"{og.oom_state}\n", "")
+        if args == ("rm", "-f", "-v", CID):
+            return subprocess.CompletedProcess(args, og.cleanup_code, "", "")
+        pytest.fail("unexpected Docker call")
 
     def run_judge(run, harness_exit):
         og.judged = (run, harness_exit)
@@ -114,6 +123,12 @@ def test_a_pass_runs_the_harness_offline_on_the_image_by_id_and_records_the_numb
     assert result.code == og.PASS and "passed: tried 3, refused 1" in result.summary
     argv = harness_argv(og)
     assert argv[argv.index("--network") + 1] == "none" and "--read-only" in argv
+    assert argv[argv.index("--tmpfs") + 1] == "/tmp"
+    assert argv[argv.index("--memory") + 1] == "24g"
+    assert argv[argv.index("--memory-swap") + 1] == "24g"
+    assert argv[argv.index("--oom-score-adj") + 1] == "500"
+    assert "--rm" not in argv  # inspect OOM state before removing the container
+    assert og.calls[-2:] == [("inspect", "--format", "{{.State.OOMKilled}}", CID), ("rm", "-f", "-v", CID)]
     run = og.checks / "runs" / records(og)[0]["run_id"]
     assert f"{run / 'harness'}:/harness:ro" in argv and any(a.endswith("/snapshots:/snapshots:ro") for a in argv)
     assert not any(str(og.checks / "harness") + ":" in a for a in argv)  # never the builders' folder
@@ -194,7 +209,42 @@ def test_market_days_count_weekdays_only():
 def test_a_harness_past_its_ceiling_is_killed_and_the_judge_is_told(og):
     og.harness_code = "timeout"
     og.gate(SHA, IMAGE)
-    assert any(c[0] == "kill" for c in og.calls) and og.judged[1] == 124
+    assert og.calls[-1] == ("rm", "-f", "-v", CID) and og.judged[1] == 124
+
+
+@pytest.mark.parametrize("exit_code,oom_state,inspect_code,reason", [
+    (137, "true", 0, "reported an OOM kill"),
+    (0, "true", 0, "reported an OOM kill"),  # a killed worker need not be the main process
+    (137, "false", 0, "OOM unconfirmed"),
+    (0, "", 0, "OOM state unreadable"),
+    (0, "", 1, "OOM inspection failed (exit 1)"),
+])
+def test_a_memory_kill_or_unknown_oom_state_cannot_pass(og, exit_code, oom_state, inspect_code, reason):
+    og.harness_code, og.oom_state, og.inspect_code = exit_code, oom_state, inspect_code
+    result = og.gate(SHA, IMAGE)
+    assert result.code == og.CANNOT_JUDGE
+    assert reason in result.summary and "24 GiB memory limit" in result.summary
+    assert not hasattr(og, "judged")  # the passing fake judge never sees the result file
+    [rec] = records(og)
+    assert rec["verdict"] == "cannot_judge" and rec["judge_exit"] is None
+    assert rec["reason"] == result.record["reason"]
+    assert og.calls[-1] == ("rm", "-f", "-v", CID)
+
+
+@pytest.mark.parametrize("oom_state", ["false", "true"])
+def test_cleanup_failure_cannot_pass_or_hide_a_memory_kill(og, oom_state):
+    og.oom_state, og.cleanup_code = oom_state, 1
+    result = og.gate(SHA, IMAGE)
+    assert result.code == og.CANNOT_JUDGE and "cleanup failed (exit 1)" in result.summary
+    assert ("24 GiB memory limit" in result.summary) == (oom_state == "true")
+    assert not hasattr(og, "judged")
+
+
+def test_no_container_id_never_removes_a_container_by_name(og):
+    og.write_cid, og.harness_code = False, 125
+    result = og.gate(SHA, IMAGE)
+    assert result.code == og.CANNOT_JUDGE and "no valid container ID (exit 125)" in result.summary
+    assert og.calls[-1][0] == "run" and not hasattr(og, "judged")
 
 
 def test_every_run_appends_one_record_and_never_rewrites_an_earlier_one(og, monkeypatch):

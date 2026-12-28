@@ -14,8 +14,9 @@ What one run does (contract: ~/rollcall-checks/owner-actions/CONTRACT.md):
   3. backend #263's harness in that image: only the files RollCall's pins.json lists are copied, hash-checked,
      into runs/<run_id>/harness/ (files 0444, folders 0555) and that copy is mounted, never the builders'
      folder, whose other files (a json.py, a stale __pycache__/*.pyc) would change what runs (QA #228 F1);
-     `docker run --rm --network none --read-only ... python -I -B /harness/entry.py` with no env file and
-     no keys (CONTRACT §4); its results stay in the run folder;
+     `docker run --network none --read-only ... python -I -B /harness/entry.py` with no env file and
+     no keys (CONTRACT §4); the container is removed after checking for a memory kill, and its results
+     stay in the run folder;
   4. RollCall's judge, allowed list and pins from RollCall's role folder (never a builder's copy; the
      builders' read-only copy in corpus/../judge must be byte-identical, or the gate cannot judge); the
      judge checks the copy holds exactly the pinned bytes and nothing else;
@@ -45,6 +46,7 @@ SKILL = Path(os.environ.get("ROLLCALL_OWNER_GATE_SKILL", str(
 #: Files of the role folder that must equal the builders' read-only copy (CONTRACT §1).
 MIRRORED = ("judge.py", "allowed.json")
 HARNESS_CEILING_S = 20 * 60
+HARNESS_MEMORY_GIB = 24
 JUDGE_CEILING_S = 5 * 60
 #: A latest capture older than this many market days is still run; the record says so (no block).
 STALE_MARKET_DAYS = 3
@@ -210,24 +212,66 @@ def image_at(image: str, sha: str) -> str:
     return image_id
 
 
+def harness_docker(operation: str, *args: str) -> str:
+    """Short Docker calls for diagnosis and cleanup; do not copy CLI output into the verdict."""
+    try:
+        result = docker(*args, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise CannotRun(f"harness Docker {operation} failed ({type(e).__name__})") from e
+    if result.returncode != 0:
+        raise CannotRun(f"harness Docker {operation} failed (exit {result.returncode})")
+    return result.stdout.strip()
+
+
 def run_harness(run: Path, image_id: str, label: str) -> int:
     """CONTRACT §4 in the candidate image, offline; its exit code (CEILING: killed, 124)."""
     out = run / "out"
     out.mkdir(mode=0o700)
-    name = f"owner-gate-{run.name}"
-    argv = ["run", "--rm", "--name", name, "--network", "none", "--read-only", "--tmpfs", "/tmp",
+    name, cidfile = f"owner-gate-{run.name}", run / "harness.cid"
+    memory, limit = f"{HARNESS_MEMORY_GIB}g", f"{HARNESS_MEMORY_GIB} GiB memory limit"
+    # Keep Docker's OOM state until inspected. Use the CID written by this run, not a name
+    # lookup, so a failed or concurrent create cannot make us remove someone else's container.
+    argv = ["run", "--name", name, "--cidfile", str(cidfile), "--network", "none", "--read-only", "--tmpfs", "/tmp",
+            "--memory", memory, "--memory-swap", memory, "--oom-score-adj", "500",
             "--user", f"{os.getuid()}:{os.getgid()}", "-e", f"OWNER_GATE_IMAGE={label}",
             "-v", f"{run / 'snapshots'}:/snapshots:ro", "-v", f"{run / 'harness'}:/harness:ro",
             "-v", f"{out}:/out", "--entrypoint", "python", image_id,
             "-I", "-B", "/harness/entry.py", "--snapshot-dir", "/snapshots", "--out", "/out/results.jsonl"]
     try:
         r = docker(*argv, timeout=HARNESS_CEILING_S)
+        exit_code, log = r.returncode, f"{r.stdout}\n{r.stderr}"
     except subprocess.TimeoutExpired:
-        docker("kill", name, timeout=60)
-        (run / "harness.log").write_text(f"harness passed its {HARNESS_CEILING_S // 60}-minute ceiling\n")
-        return 124
-    (run / "harness.log").write_text(f"{r.stdout}\n{r.stderr}")
-    return r.returncode
+        # expected(harness-timeout): inspect before 'rm -f' stops this container, then report 124.
+        exit_code, log = 124, f"harness passed its {HARNESS_CEILING_S // 60}-minute ceiling\n"
+    # Docker run can create an empty CID file even when the container could not be created.
+    cid = cidfile.read_text().strip() if cidfile.exists() else ""
+    if len(cid) != 64 or any(c not in "0123456789abcdef" for c in cid):
+        raise CannotRun(f"harness Docker run wrote no valid container ID (exit {exit_code}); cannot verify {limit}")
+
+    failures = []
+    try:
+        oom = harness_docker("OOM inspection", "inspect", "--format", "{{.State.OOMKilled}}", cid)
+        if oom == "true":
+            failures.append(f"harness Docker reported an OOM kill (exit {exit_code}; {limit})")
+        elif oom != "false":
+            failures.append(f"harness Docker OOM state unreadable; cannot verify {limit}")
+        elif exit_code == 137:
+            failures.append(f"harness exited 137; it may have hit the {limit} (OOM unconfirmed)")
+    except CannotRun as e:
+        failures.append(f"{e}; cannot verify {limit}")
+    finally:
+        try:
+            # Match --rm's removal of anonymous volumes; force stops a timed-out container too.
+            harness_docker("cleanup", "rm", "-f", "-v", cid)
+        except CannotRun as e:
+            failures.append(str(e))
+    try:
+        (run / "harness.log").write_text(log)
+    except OSError as e:
+        failures.append(f"writing harness.log failed ({type(e).__name__})")
+    if failures:
+        raise CannotRun("; ".join(failures))
+    return exit_code
 
 
 def prune_runs(runs: Path) -> None:
